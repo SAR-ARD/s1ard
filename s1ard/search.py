@@ -32,38 +32,71 @@ class STACArchive(SceneArchive):
     Parameters
     ----------
     url:
-        the catalog URL
+        the catalog URL. Mutually exclusive with `catalog`.
     collections:
         the catalog collection(s) to be searched
     timeout:
-        the allowed timeout in seconds
+        the allowed timeout in seconds.
+        Only applicable when opening a catalog from a URL.
     max_retries:
         the number of times to retry requests.
         Set to `None` to disable retries.
+        Only applicable when opening a catalog from a URL.
+    catalog:
+        an existing STAC API client. This allows the use of
+        preconfigured clients, e.g. with custom authentication,
+        request modifiers or HTTP settings.
+        The client is used without modifying its configuration.
+        Mutually exclusive with `url`.
     
     See Also
     --------
+    pystac_client.Client
     pystac_client.Client.open
     pystac_client.stac_api_io.StacApiIO
     """
     
     def __init__(
-            self,
-            url: str,
-            collections: str | list[str],
-            timeout: int = 60,
-            max_retries: int | None = 20
+        self,
+        url: str | None = None,
+        collections: str | list[str] | None = None,
+        timeout: int = 60,
+        max_retries: int | None = 20,
+        *,
+        catalog: Client | None = None
     ) -> None:
-        self.url = url
-        self.timeout = timeout
-        self.max_tries = max_retries
-        self._open_catalog()
+        if (url is None) == (catalog is None):
+            raise ValueError(
+                "Exactly one of 'url' and 'catalog' must be provided."
+            )
+        
         if isinstance(collections, str):
             self.collections = [collections]
         elif isinstance(collections, list):
             self.collections = collections
         else:
-            raise TypeError("'collections' must be of type str or list")
+            raise TypeError(
+                "'collections' must be of type str or list"
+            )
+        
+        if catalog is not None and not isinstance(catalog, Client):
+            raise TypeError(
+                "'catalog' must be of type pystac_client.Client"
+            )
+        
+        self.timeout = timeout
+        self.max_tries = max_retries
+        
+        if catalog is not None:
+            self.catalog = catalog
+            self.url = catalog.get_self_href()
+        else:
+            self.url = url
+            self.catalog = self._open_catalog(
+                url=url,
+                timeout=timeout,
+                max_retries=max_retries
+            )
     
     def __enter__(self) -> STACArchive:
         return self
@@ -105,11 +138,20 @@ class STACArchive(SceneArchive):
             i = j
         return keep
     
-    def _open_catalog(self) -> None:
-        stac_api_io = StacApiIO(max_retries=self.max_tries)
-        self.catalog = Client.open(url=self.url,
-                                   stac_io=stac_api_io,
-                                   timeout=self.timeout)
+    @staticmethod
+    def _open_catalog(
+        url: str,
+        timeout: int,
+        max_retries: int | None
+    ) -> Client:
+        stac_api_io = StacApiIO(
+            max_retries=max_retries
+        )
+        return Client.open(
+            url=url,
+            stac_io=stac_api_io,
+            timeout=timeout
+        )
     
     def close(self) -> None:
         del self.catalog
