@@ -2,9 +2,11 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import ANY, Mock, patch
 
 import pytest
+from pystac import Asset, Item
 from pystac_client import Client
 from pyproj import Transformer
-from shapely.geometry import MultiPolygon, box, shape
+from shapely import wkb, wkt
+from shapely.geometry import MultiPolygon, box, mapping, shape
 from shapely.ops import transform
 from spatialist.vector import wkt2vector
 
@@ -246,3 +248,77 @@ def test_spatial_multiple_features(archive, open_catalog):
             archive.select(vectorobject=vector)
     
     open_catalog.return_value.search.assert_not_called()
+
+
+@pytest.fixture
+def stac_item(archive, tmp_path):
+    scene_id = 'S1A_IW_GRDH_1SDV_20200708T182643_20200708T182708_033367_03DDAA_9550'
+    polygon = box(10, 45, 11, 46)
+    item = Item(
+        id=scene_id,
+        collection=GRD,
+        geometry=mapping(polygon),
+        bbox=list(polygon.bounds),
+        datetime=datetime(2020, 7, 8, 18, 26, 43, tzinfo=timezone.utc),
+        properties={
+            'platform': 'sentinel-1a',
+            'start_datetime': '2020-07-08T18:26:43.125Z',
+            'end_datetime': '2020-07-08T18:27:08.250Z',
+            'created': '2020-07-09T01:00:00Z',
+            'sar:product_type': 'GRD',
+            'sar:instrument_mode': 'IW',
+            's1:datatake': '03DDAA',
+        },
+    )
+    item.add_asset('folder', Asset(href=(tmp_path / f'{scene_id}.SAFE').as_posix()))
+    archive.catalog.search.return_value.items.return_value = [item]
+    return item
+
+
+def test_return_values(archive, stac_item):
+    fields = [
+        'sensor', 'maxdate', 'scene', 'frameNumber', 'acquisition_mode',
+        'mindate', 'product', 'geometry_wkt', 'geometry_wkb',
+    ]
+    [row] = archive.select(return_value=fields, check_exist=False)
+    
+    assert isinstance(row, tuple)
+    assert row[:7] == (
+        'S1A', '20200708T182708', stac_item.assets['folder'].href,
+        '03DDAA', 'IW', '20200708T182643', 'GRD',
+    )
+    assert tuple(type(value) for value in row) == (str,) * 8 + (bytes,)
+
+
+def test_return_geometry(archive, stac_item):
+    [(text, binary)] = archive.select(
+        return_value=['geometry_wkt', 'geometry_wkb'], check_exist=False,
+    )
+    
+    expected = shape(stac_item.geometry)
+    assert isinstance(text, str)
+    assert isinstance(binary, bytes)
+    assert wkt.loads(text).equals(expected)
+    assert wkb.loads(binary).equals(expected)
+
+
+@pytest.mark.parametrize(
+    'return_value',
+    ['product', ['product']],
+    ids=['string', 'list'],
+)
+def test_single_return_value(archive, stac_item, return_value):
+    assert archive.select(return_value=return_value, check_exist=False) == ['GRD']
+
+
+def test_invalid_return_value(archive, stac_item):
+    with pytest.raises(ValueError, match='unsupported_field'):
+        archive.select(return_value='unsupported_field', check_exist=False)
+
+
+@pytest.mark.parametrize(
+    'return_value', ['product', ['product', 'sensor']],
+    ids=['single', 'multiple'],
+)
+def test_empty_results(archive, return_value):
+    assert archive.select(return_value=return_value, check_exist=False) == []
