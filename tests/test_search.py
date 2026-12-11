@@ -1,4 +1,5 @@
 import re
+from datetime import datetime, timedelta, timezone
 from operator import ge, le
 import pytest
 from pyroSAR.drivers import identify
@@ -391,3 +392,34 @@ def test_open_temporal_intervals(
         result = archive.select(**query, **{bound: limit}, date_strict=date_strict)
     
     assert sorted(result) == expected
+
+
+UTC_BOUNDS = (
+    datetime(2020, 7, 8, 18, 26, 40, tzinfo=timezone.utc),
+    datetime(2020, 7, 8, 18, 27, 15, tzinfo=timezone.utc),
+)
+UTC_PLUS_TWO_BOUNDS = tuple(
+    bound.astimezone(timezone(timedelta(hours=2))) for bound in UTC_BOUNDS
+)
+
+
+@pytest.mark.parametrize(
+    'bounds', [
+        ('20200708T182640', '20200708T182715'),
+        tuple(bound.replace(tzinfo=None) for bound in UTC_BOUNDS),
+        UTC_BOUNDS,
+        UTC_PLUS_TWO_BOUNDS,
+        tuple(bound.isoformat() for bound in UTC_PLUS_TWO_BOUNDS),
+    ], ids=['compact', 'naive', 'utc', 'offset-datetime', 'offset-iso8601'],
+)
+def test_temporal_utc_conversion(archive_setup, bounds):
+    archive, search_options, _ = archive_setup
+    mindate, maxdate = bounds
+    with archive:
+        result = archive.select(
+            sensor='S1A', product='GRD', acquisition_mode='IW',
+            mindate=mindate, maxdate=maxdate, date_strict=True,
+            return_value=['mindate', 'maxdate'], **search_options,
+        )
+    
+    assert result == [('20200708T182643', '20200708T182708')]
