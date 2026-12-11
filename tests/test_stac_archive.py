@@ -200,3 +200,49 @@ def test_utc_conversion(archive, open_catalog):
     
     archive.select(mindate=start.astimezone(offset), maxdate=end.astimezone(offset))
     assert search.call_args.kwargs == utc_query
+
+
+def test_spatial_filter(archive, open_catalog):
+    polygon = box(10, 45, 11, 46)
+    with wkt2vector(polygon.wkt, srs=4326) as vector:
+        archive.select(vectorobject=vector)
+    
+    intersects = shape(open_catalog.return_value.search.call_args.kwargs['intersects'])
+    assert intersects.equals(polygon)
+
+
+def test_spatial_reprojection(archive, open_catalog):
+    polygon = box(10, 45, 11, 46)
+    to_mercator = Transformer.from_crs(4326, 3857, always_xy=True)
+    projected = transform(to_mercator.transform, polygon)
+    with wkt2vector(projected.wkt, srs=3857) as vector:
+        original_wkt = vector.convert2wkt()
+        archive.select(vectorobject=vector)
+        
+        assert vector.getProjection('epsg') == 3857
+        assert vector.convert2wkt() == original_wkt
+    
+    intersects = shape(open_catalog.return_value.search.call_args.kwargs['intersects'])
+    assert intersects.geom_type == 'Polygon'
+    assert intersects.is_valid
+    assert intersects.hausdorff_distance(polygon) < 1e-8
+
+
+def test_spatial_multipolygon(archive, open_catalog):
+    multipolygon = MultiPolygon([box(10, 45, 11, 46), box(12, 45, 13, 46)])
+    assert multipolygon.is_valid
+    with wkt2vector(multipolygon.wkt, srs=4326) as vector:
+        archive.select(vectorobject=vector)
+    
+    intersects = shape(open_catalog.return_value.search.call_args.kwargs['intersects'])
+    assert intersects.is_valid
+    assert intersects.equals(multipolygon)
+
+
+def test_spatial_multiple_features(archive, open_catalog):
+    polygons = [box(10, 45, 11, 46), box(12, 45, 13, 46)]
+    with wkt2vector([polygon.wkt for polygon in polygons], srs=4326) as vector:
+        with pytest.raises(RuntimeError, match='one feature'):
+            archive.select(vectorobject=vector)
+    
+    open_catalog.return_value.search.assert_not_called()
