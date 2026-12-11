@@ -268,6 +268,7 @@ def stac_item(archive, tmp_path):
             'created': '2020-07-09T01:00:00Z',
             'sar:product_type': 'GRD',
             'sar:instrument_mode': 'IW',
+            'sar:polarizations': ['VV', 'VH'],
             's1:datatake': '03DDAA',
         },
     )
@@ -363,3 +364,88 @@ def test_scene_existence(archive, stac_item, tmp_path, exists, check_exist):
     
     [result] = archive.select(check_exist=check_exist)
     assert Path(result) == (scene.resolve() if exists else scene)
+
+
+@pytest.fixture
+def make_stac_item(stac_item):
+    def make_item(scene_id, **properties):
+        item = stac_item.clone()
+        item.id = scene_id
+        item.properties.update(properties)
+        if 'start_datetime' in properties:
+            item.datetime = datetime.fromisoformat(
+                properties['start_datetime'].replace('Z', '+00:00'),
+            )
+        asset = item.assets['folder']
+        asset.href = Path(asset.href).with_name(f'{scene_id}.SAFE').as_posix()
+        return item
+    
+    return make_item
+
+
+@pytest.mark.parametrize(
+    'newest_first',
+    [False, True],
+    ids=['oldest-first', 'newest-first'],
+)
+def test_duplicate_selection(archive, stac_item, make_stac_item, newest_first):
+    newer = make_stac_item(stac_item.id[:-4] + '0001', created='2020-07-10T01:00:00Z')
+    items = [newer, stac_item] if newest_first else [stac_item, newer]
+    archive.catalog.search.return_value.items.return_value = items
+    
+    assert archive.select(check_exist=False) == [newer.assets['folder'].href]
+
+
+def test_multiple_duplicate_groups(archive, stac_item, make_stac_item):
+    first_latest = make_stac_item(
+        stac_item.id[:-4] + '0001',
+        created='2020-07-10T01:00:00Z',
+    )
+    second_id = stac_item.id.replace(
+        '20200708T182643_20200708T182708',
+        '20200708T182708_20200708T182733',
+    )
+    interval = {
+        'start_datetime': '2020-07-08T18:27:08Z',
+        'end_datetime': '2020-07-08T18:27:33Z',
+    }
+    second_older = make_stac_item(second_id, **interval)
+    second_latest = make_stac_item(
+        second_id[:-4] + 'FFFF', **interval,
+        created='2020-07-10T01:00:00Z',
+    )
+    archive.catalog.search.return_value.items.return_value = [
+        second_latest, stac_item, second_older, first_latest,
+    ]
+    
+    expected = [item.assets['folder'].href for item in (first_latest, second_latest)]
+    assert sorted(archive.select(check_exist=False)) == sorted(expected)
+
+
+@pytest.mark.parametrize(
+    ('original', 'replacement', 'properties'), [
+        ('S1A_', 'S1B_', {'platform': 'sentinel-1b'}),
+        ('_IW_', '_EW_', {'sar:instrument_mode': 'EW'}),
+        ('_GRDH_', '_SLC__', {'sar:product_type': 'SLC'}),
+        ('_1SDV_', '_1SSV_', {'sar:polarizations': ['VV']}),
+        (
+                '20200708T182643',
+                '20200708T182644',
+                {'start_datetime': '2020-07-08T18:26:44.125Z'},
+        ),
+        (
+                '20200708T182708',
+                '20200708T182709',
+                {'end_datetime': '2020-07-08T18:27:09.250Z'},
+        ),
+    ], ids=['platform', 'mode', 'product', 'polarization', 'start', 'stop'],
+)
+def test_distinct_acquisitions(
+    archive, stac_item, make_stac_item, original, replacement,
+    properties,
+):
+    other = make_stac_item(stac_item.id.replace(original, replacement, 1), **properties)
+    archive.catalog.search.return_value.items.return_value = [other, stac_item]
+    
+    expected = [item.assets['folder'].href for item in (stac_item, other)]
+    assert sorted(archive.select(check_exist=False)) == sorted(expected)
