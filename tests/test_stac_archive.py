@@ -50,3 +50,53 @@ def test_invalid_initialization(open_catalog, use_both):
 
     with pytest.raises(ValueError):
         STACArchive(collections=GRD, **kwargs)
+
+
+@pytest.fixture
+def archive(open_catalog):
+    open_catalog.return_value.search.return_value.items.return_value = iter(())
+    return STACArchive(url=URL, collections=GRD)
+
+
+@pytest.mark.parametrize(('field', 'value', 'property_name', 'operator', 'expected'), [
+    ('sensor', 'S1A', 'platform', '=', 'sentinel-1a'),
+    ('sensor', ['S1B', 'S1C', 'S1D'], 'platform', 'in',
+     ['sentinel-1b', 'sentinel-1c', 'sentinel-1d']),
+    ('product', 'GRD', 'sar:product_type', '=', 'GRD'),
+    ('product', ['GRD', 'SLC'], 'sar:product_type', 'in', ['GRD', 'SLC']),
+    ('acquisition_mode', 'IW', 'sar:instrument_mode', '=', 'IW'),
+    ('acquisition_mode', ['IW', 'EW'], 'sar:instrument_mode', 'in', ['IW', 'EW']),
+], ids=['sensor-scalar', 'sensor-list', 'product-scalar', 'product-list',
+        'mode-scalar', 'mode-list'])
+def test_query_filters(archive, open_catalog, field, value, property_name, operator, expected):
+    archive.select(**{field: value})
+
+    assert open_catalog.return_value.search.call_args.kwargs['filter'] == {
+        'op': 'and',
+        'args': [{'op': operator, 'args': [{'property': property_name}, expected]}],
+    }
+
+
+@pytest.mark.parametrize('datatake', ['03DDAA', 0x03DDAA], ids=['hex', 'integer'])
+def test_datatake_filter(archive, open_catalog, datatake):
+    archive.select(frameNumber=datatake)
+
+    assert open_catalog.return_value.search.call_args.kwargs['filter'] == {
+        'op': 'and',
+        'args': [{'op': '=', 'args': [{'property': 's1:datatake'}, '03DDAA']}],
+    }
+
+
+def test_combined_filters(archive, open_catalog):
+    archive.select(sensor='S1A', product='GRD', acquisition_mode='IW', frameNumber='03DDAA')
+
+    cql = open_catalog.return_value.search.call_args.kwargs['filter']
+    assert cql['op'] == 'and'
+    assert len(cql['args']) == 4
+    for property_name, value in [
+        ('platform', 'sentinel-1a'),
+        ('sar:product_type', 'GRD'),
+        ('sar:instrument_mode', 'IW'),
+        ('s1:datatake', '03DDAA'),
+    ]:
+        assert {'op': '=', 'args': [{'property': property_name}, value]} in cql['args']
