@@ -5,6 +5,10 @@ from pyroSAR.archive import Archive
 from s1ard.search import STACArchive, STACParquetArchive, collect_neighbors
 from cesard.search import ASFArchive, scene_select
 from shapely import wkt
+from pyproj import Transformer
+from shapely.geometry import box
+from shapely.ops import transform
+from spatialist.vector import wkt2vector
 
 
 @pytest.fixture(params=[Archive, ASFArchive, STACArchive, STACParquetArchive])
@@ -198,3 +202,62 @@ def test_aoi_date():
         )
     assert len(scenes) == 2
     assert len(tiles) == 1
+
+
+SPATIAL_QUERY = {
+    'sensor': 'S1A', 'product': 'GRD', 'acquisition_mode': 'IW',
+    'mindate': '20200708T182640', 'maxdate': '20200708T182715',
+    'date_strict': True, 'return_value': ['mindate', 'maxdate'],
+}
+# The first box lies inside the footprint of the slice ending in 9550.
+INSIDE_FOOTPRINT = box(-3, 6.8, -2.99, 6.81)
+OUTSIDE_FOOTPRINT = box(10, 45, 10.01, 45.01)
+EXPECTED_INTERVAL = [('20200708T182643', '20200708T182708')]
+
+
+def test_spatial_filter(archive_setup):
+    archive, search_options, _ = archive_setup
+    with archive:
+        with wkt2vector(INSIDE_FOOTPRINT.wkt, srs=4326) as vector:
+            matching = archive.select(
+                vectorobject=vector,
+                **SPATIAL_QUERY,
+                **search_options,
+            )
+        with wkt2vector(OUTSIDE_FOOTPRINT.wkt, srs=4326) as vector:
+            excluded = archive.select(
+                vectorobject=vector,
+                **SPATIAL_QUERY,
+                **search_options,
+            )
+    
+    assert sorted(matching) == EXPECTED_INTERVAL
+    assert excluded == []
+
+
+def test_spatial_reprojection(archive_setup):
+    archive, search_options, _ = archive_setup
+    to_mercator = Transformer.from_crs(4326, 3857, always_xy=True)
+    projected = transform(to_mercator.transform, INSIDE_FOOTPRINT)
+    
+    with archive:
+        for polygon, epsg in [(INSIDE_FOOTPRINT, 4326), (projected, 3857)]:
+            with wkt2vector(polygon.wkt, srs=epsg) as vector:
+                original = vector.convert2wkt()
+                result = archive.select(
+                    vectorobject=vector,
+                    **SPATIAL_QUERY,
+                    **search_options,
+                )
+                
+                assert vector.convert2wkt() == original
+                assert vector.getProjection('epsg') == epsg
+                assert sorted(result) == EXPECTED_INTERVAL
+
+
+def test_spatial_multiple_features(archive_setup):
+    archive, search_options, _ = archive_setup
+    features = [INSIDE_FOOTPRINT.wkt, OUTSIDE_FOOTPRINT.wkt]
+    with archive, wkt2vector(features, srs=4326) as vector:
+        with pytest.raises(RuntimeError, match='one feature'):
+            archive.select(vectorobject=vector, **SPATIAL_QUERY, **search_options)
