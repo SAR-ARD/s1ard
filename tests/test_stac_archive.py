@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
 import pytest
@@ -322,3 +323,43 @@ def test_invalid_return_value(archive, stac_item):
 )
 def test_empty_results(archive, return_value):
     assert archive.select(return_value=return_value, check_exist=False) == []
+
+
+@pytest.mark.parametrize('nested', [False, True], ids=['safe-directory', 'nested-file'])
+def test_scene_path_extraction(archive, stac_item, nested):
+    asset = stac_item.assets['folder']
+    scene = Path(asset.href)
+    if nested:
+        asset.href = (scene / 'measurement' / 'image.tiff').as_posix()
+    
+    [result] = archive.select(check_exist=False)
+    assert Path(result) == scene
+
+
+def test_scene_path_file_uri(archive, stac_item):
+    asset = stac_item.assets['folder']
+    local_path = Path(asset.href)
+    # Use a POSIX-style asset URI like those published by the catalog.
+    scene = '/' + local_path.relative_to(local_path.anchor).as_posix()
+    asset.href = f'file://{scene}'
+    
+    assert archive.select(check_exist=False) == [scene]
+
+
+@pytest.mark.parametrize('exists', [True, False], ids=['existing', 'missing'])
+@pytest.mark.parametrize('check_exist', [True, False], ids=['check', 'no-check'])
+def test_scene_existence(archive, stac_item, tmp_path, exists, check_exist):
+    asset = stac_item.assets['folder']
+    scene = Path(asset.href)
+    if exists:
+        scene.mkdir()
+        subdirectory = tmp_path / 'subdirectory'
+        subdirectory.mkdir()
+        asset.href = (subdirectory / '..' / scene.name).as_posix()
+    elif check_exist:
+        with pytest.raises(RuntimeError, match='scene does not exist locally'):
+            archive.select(check_exist=True)
+        return
+    
+    [result] = archive.select(check_exist=check_exist)
+    assert Path(result) == (scene.resolve() if exists else scene)
