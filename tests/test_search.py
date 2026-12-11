@@ -136,6 +136,53 @@ def test_temporal_selection(archive_setup):
     ]
 
 
+def _assert_scalar_filter(archive_setup, field, nonmatching):
+    archive, search_options, _ = archive_setup
+    query = {
+        'sensor': 'S1A', 'product': 'GRD', 'acquisition_mode': 'IW',
+        'mindate': '20200708T182640', 'maxdate': '20200708T182715',
+        'date_strict': True, 'return_value': ['mindate', 'maxdate'],
+        **search_options,
+    }
+    
+    with archive:
+        matching = archive.select(**query)
+        excluded = archive.select(**(query | {field: nonmatching}))
+    
+    assert sorted(matching) == [('20200708T182643', '20200708T182708')]
+    assert excluded == []
+
+
+def test_sensor_filter(archive_setup):
+    _assert_scalar_filter(archive_setup, 'sensor', 'S1B')
+
+
+def test_product_filter(archive_setup):
+    archive, search_options, _ = archive_setup
+    query = {
+        'sensor': 'S1A', 'acquisition_mode': 'IW',
+        'mindate': '20200708T182640', 'maxdate': '20200708T182715',
+        'date_strict': True, 'return_value': ['product', 'mindate', 'maxdate'],
+        **search_options,
+    }
+    
+    with archive:
+        grd = archive.select(product='GRD', **query)
+        slc = archive.select(product='SLC', **query)
+    
+    assert sorted(grd) == [('GRD', '20200708T182643', '20200708T182708')]
+    expected_slc = (
+        [('SLC', '20200708T182641', '20200708T182709')] if isinstance(
+            archive, ASFArchive,
+        ) else []
+    )
+    assert sorted(slc) == expected_slc
+
+
+def test_acquisition_mode_filter(archive_setup):
+    _assert_scalar_filter(archive_setup, 'acquisition_mode', 'EW')
+
+
 def test_aoi_date():
     """
     make sure the combination of aoi_tiles and a date range does not return
