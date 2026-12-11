@@ -189,21 +189,29 @@ def test_acquisition_mode_filter(archive_setup):
     _assert_scalar_filter(archive_setup, 'acquisition_mode', 'EW')
 
 
-def test_aoi_date():
-    """
-    make sure the combination of aoi_tiles and a date range does not return
-    incomplete results
-    """
-    #
-    with ASFArchive() as archive:
+def test_aoi_date(archive_setup):
+    """Make sure an explicit AOI and date range return the complete selection."""
+    archive, search_options, _ = archive_setup
+    with archive:
+        if isinstance(archive, Archive):
+            # Include neighboring slices from the window used by scene_select().
+            with ASFArchive() as source:
+                scenes = source.select(
+                    sensor='S1A', product='GRD',
+                    mindate='20200207T051736', maxdate='20200207T052002',
+                    date_strict=False, return_value='ASF',
+                )
+            archive.insert(scenes)
+        
         scenes, tiles = scene_select(
             archive=archive,
             sensor='S1A', product='GRD',
             mindate='20200207T051836', maxdate='20200207T051902',
             aoi_tiles=['33TUM'],
+            **search_options,
         )
     assert len(scenes) == 2
-    assert len(tiles) == 1
+    assert tiles == ['33TUM']
 
 
 SPATIAL_QUERY = {
