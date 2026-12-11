@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 from unittest.mock import patch
@@ -361,3 +362,118 @@ def test_missing_datatake_identity(column):
     expected = values.iloc[1:].copy()
 
     pd.testing.assert_frame_equal(_filter_s1_duplicates(values), expected)
+
+
+def test_duplicate_group_without_dominant_configuration():
+    first = _scene('9550')
+    second = _scene('9551', offset=23)
+    third = _scene('9552', offset=46)
+    original_sv = _scene('9553', offset=69, polarization='SV')
+    reprocessed_sv = _scene('304A', offset=69, polarization='SV')
+    values = _scene_frame(
+        (first, 1, 4, OLDER), (second, 2, 4, OLDER), (third, 3, 4, OLDER),
+        (original_sv, 4, 4, OLDER), (reprocessed_sv, 4, 4, NEWER),
+    )
+
+    result = _filter_s1_duplicates(values)
+
+    assert sorted(result['scene']) == sorted([first, second, third, reprocessed_sv])
+    keys = ['sensor', 'frameNumber', 'slice_number', 'total_slices']
+    assert len(result) == len(values[keys].drop_duplicates())
+
+
+@pytest.mark.parametrize(
+    'include_older', [False, True], ids=['one-valid-date', 'multiple-valid-dates'],
+)
+def test_duplicate_slice_prefers_valid_processing_dates(include_older):
+    missing = _scene('0001')
+    newest = _scene('304A')
+    rows = [(newest, 1, 2, NEWER), (missing, 1, 2, None)]
+    if include_older:
+        rows.append((_scene('0002'), 1, 2, OLDER))
+    values = _scene_frame(*rows)
+
+    assert _filter_s1_duplicates(values)['scene'].tolist() == [newest]
+
+
+@pytest.mark.parametrize('processing_date', [OLDER, None], ids=['identical-dates', 'missing-dates'])
+@pytest.mark.parametrize('smallest_first', [False, True], ids=['descending', 'ascending'])
+def test_duplicate_slice_breaks_date_ties_by_scene_path(processing_date, smallest_first):
+    smallest = _scene('304A').replace('/catalog/', '/a/')
+    largest = _scene('0001').replace('/catalog/', '/z/')
+    scenes = [smallest, largest] if smallest_first else [largest, smallest]
+    values = _scene_frame(*((scene, 1, 2, processing_date) for scene in scenes))
+
+    assert _filter_s1_duplicates(values)['scene'].tolist() == [smallest]
+
+
+def test_identical_scene_and_processing_date_keeps_first_occurrence():
+    scene = _scene('9550')
+    values = _scene_frame((scene, 1, 2, OLDER), (scene, 1, 2, OLDER))
+    values['archive_tier'] = ['cold', 'hot']
+    values.index = [91, 42]
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[0]])
+
+
+@pytest.mark.parametrize('dominant_date', [OLDER, None], ids=['older', 'missing'])
+def test_duplicate_slice_prefers_dominant_configuration_before_date(dominant_date):
+    dominant = _scene('9550')
+    newer_sv = _scene('304A', polarization='SV')
+    second = _scene('9551', offset=23)
+    values = _scene_frame(
+        (dominant, 1, 2, dominant_date), (newer_sv, 1, 2, NEWER),
+        (second, 2, 2, OLDER),
+    )
+
+    assert sorted(_filter_s1_duplicates(values)['scene']) == sorted([dominant, second])
+
+
+def test_candidate_ranking_is_independent_for_each_slice_group():
+    first = _scene('9550')
+    second = _scene('9551', offset=23, polarization='SV')
+    third = _scene('9552', offset=46)
+    fourth = _scene('9553', offset=69)
+    values = _scene_frame(
+        (_scene('304A'), 1, 4, None),
+        (second, 2, 4, NEWER),
+        (_scene('304B', offset=46, polarization='SV'), 3, 4, NEWEST),
+        (first, 1, 4, OLDER),
+        (_scene('304C', offset=23, polarization='SV'), 2, 4, None),
+        (third, 3, 4, None),
+        (fourth, 4, 4, OLDER),
+    )
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[1, 3, 5, 6]])
+
+
+def test_duplicate_filter_is_idempotent():
+    first = _scene('9550')
+    second = _scene('9551', offset=23, polarization='SV')
+    third = _scene('9552', offset=46, polarization='SV')
+    values = _scene_frame(
+        (first, 1, 3, NEWEST), (_scene('304A'), 1, 3, NEWER), (_scene('304B'), 1, 3, OLDER),
+        (second, 2, 3, OLDER), (third, 3, 3, OLDER),
+    )
+    values['archive_tier'] = pd.Categorical(['cold', 'hot', 'hot', 'cold', 'cold'])
+    values.index = pd.Index([91, 42, 91, 17, 7], name='catalog_row')
+
+    once = _filter_s1_duplicates(values)
+    twice = _filter_s1_duplicates(once)
+
+    pd.testing.assert_frame_equal(once, values.iloc[[0, 3, 4]])
+    pd.testing.assert_frame_equal(twice, once)
+
+
+def test_regular_slice_deduplication_logs_at_debug_level(caplog, capsys):
+    values = _scene_frame(
+        (_scene('9550'), 1, 2, OLDER), (_scene('304A'), 1, 2, NEWER),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger='s1ard'):
+        _filter_s1_duplicates(values)
+
+    assert capsys.readouterr().out == ''
+    assert (
+        's1ard', logging.DEBUG, "regularly sliced datatakes affected by duplication: ['S1A_03DDAA']",
+    ) in caplog.record_tuples
