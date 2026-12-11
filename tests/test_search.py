@@ -7,28 +7,10 @@ from cesard.search import ASFArchive, scene_select
 from shapely import wkt
 
 
-@pytest.mark.parametrize(
-    'archive_class', [
-        Archive, ASFArchive, STACArchive, STACParquetArchive,
-    ],
-)
-def test_archive(archive_class, stac, stac_parquet, testdata, tmpdir):
-    """
-    Test archive functionality for different archive types
-
-    Parameters
-    ----------
-    archive_class : class
-        The archive class to test (STACArchive or ASFArchive)
-    stac : dict
-        STAC configuration dictionary
-    testdata : dict
-        Test data dictionary
-    """
-    search_args = {
-        'sensor': 'S1A', 'product': 'GRD',
-        'mindate': '20200708T182600', 'maxdate': '20200708T182800',
-    }
+@pytest.fixture(params=[Archive, ASFArchive, STACArchive, STACParquetArchive])
+def archive_setup(request, stac, stac_parquet, tmpdir):
+    archive_class = request.param
+    search_options = {}
     if archive_class is Archive:
         dbfile = str(tmpdir / 'scenes.db')
         archive_args = {'dbfile': dbfile, 'cleanup': False}
@@ -50,7 +32,7 @@ def test_archive(archive_class, stac, stac_parquet, testdata, tmpdir):
             'url': stac['url'],
             'collections': [stac['collection']],
         }
-        search_args['check_exist'] = False
+        search_options['check_exist'] = False
         file_ext = '.SAFE'
     elif archive_class is STACParquetArchive:
         archive_args = {'files': stac_parquet}
@@ -60,8 +42,19 @@ def test_archive(archive_class, stac, stac_parquet, testdata, tmpdir):
             f'archive_class must be STACArchive or ASFArchive, '
             f'is {type(archive_class)}',
         )
+    return archive_class(**archive_args), search_options, file_ext
+
+
+def test_archive(archive_setup, testdata):
+    """Test archive functionality for different archive types."""
+    archive, search_options, file_ext = archive_setup
+    search_args = {
+        'sensor': 'S1A', 'product': 'GRD',
+        'mindate': '20200708T182600', 'maxdate': '20200708T182800',
+        **search_options,
+    }
     
-    with archive_class(**archive_args) as archive:
+    with archive:
         scenes = archive.select(**search_args)
         assert len(scenes) == 4
         
@@ -119,6 +112,28 @@ def test_archive(archive_class, stac, stac_parquet, testdata, tmpdir):
         
         assert len(scenes) == 5
         assert len(tiles) == 31
+
+
+def test_temporal_selection(archive_setup):
+    """Verify containment and overlap for the same Sentinel-1 acquisition window."""
+    archive, search_options, _ = archive_setup
+    query = {
+        'sensor': 'S1A', 'product': 'GRD', 'acquisition_mode': 'IW',
+        'mindate': '20200708T182640', 'maxdate': '20200708T182715',
+        'return_value': ['mindate', 'maxdate'],
+        **search_options,
+    }
+    
+    with archive:
+        strict = archive.select(**query, date_strict=True)
+        overlap = archive.select(**query, date_strict=False)
+    
+    assert sorted(strict) == [('20200708T182643', '20200708T182708')]
+    assert sorted(overlap) == [
+        ('20200708T182614', '20200708T182643'),
+        ('20200708T182643', '20200708T182708'),
+        ('20200708T182708', '20200708T182733'),
+    ]
 
 
 def test_aoi_date():
