@@ -1,4 +1,5 @@
 import re
+from operator import ge, le
 import pytest
 from pyroSAR.drivers import identify
 from pyroSAR.archive import Archive
@@ -320,11 +321,11 @@ EXPECTED_DATATAKE = [('03DDAA', '20200708T182643', '20200708T182708')]
 def test_datatake_filter(archive_setup):
     archive, search_options, _ = archive_setup
     query = {**DATATAKE_QUERY, **search_options}
-
+    
     with archive:
         matching = archive.select(frameNumber='03DDAA', **query)
         excluded = archive.select(frameNumber='03DDAB', **query)
-
+    
     assert sorted(matching) == EXPECTED_DATATAKE
     assert excluded == []
 
@@ -335,10 +336,58 @@ def test_datatake_filter(archive_setup):
 def test_datatake_integer(archive_setup):
     archive, search_options, _ = archive_setup
     query = {**DATATAKE_QUERY, **search_options}
-
+    
     with archive:
         hexadecimal = archive.select(frameNumber='03DDAA', **query)
         integer = archive.select(frameNumber=0x03DDAA, **query)
-
+    
     assert sorted(hexadecimal) == EXPECTED_DATATAKE
     assert sorted(integer) == EXPECTED_DATATAKE
+
+
+@pytest.mark.parametrize(
+    ('bound', 'limit', 'date_strict', 'index', 'compare'), [
+        ('mindate', '20200708T182640', True, 0, ge),
+        ('mindate', '20200708T182640', False, 1, ge),
+        ('maxdate', '20200708T182715', True, 1, le),
+        ('maxdate', '20200708T182715', False, 0, le),
+        ('mindate', '20200708T182644', False, 1, ge),
+    ], ids=[
+        'strict-lower', 'overlap-lower', 'strict-upper', 'overlap-upper',
+        'overlap-lower-excludes-first-slice',
+    ],
+)
+def test_open_temporal_intervals(
+    archive_setup,
+    bound,
+    limit,
+    date_strict,
+    index,
+    compare,
+):
+    archive, search_options, _ = archive_setup
+    query = {
+        'sensor': 'S1A', 'product': 'GRD', 'acquisition_mode': 'IW',
+        'frameNumber': '03DDAA', 'return_value': ['mindate', 'maxdate'],
+        **search_options,
+    }
+    known_intervals = {
+        ('20200708T182614', '20200708T182643'),
+        ('20200708T182643', '20200708T182708'),
+        ('20200708T182708', '20200708T182733'),
+    }
+    
+    with archive:
+        reference = sorted(archive.select(**query))
+        assert known_intervals.issubset(reference)
+        expected = [interval for interval in reference if
+            compare(interval[index], limit)]
+        assert expected
+        # The first slice ends after 18:26:40. The later overlap bound exercises
+        # exclusion.
+        if (bound, limit, date_strict) != ('mindate', '20200708T182640', False):
+            assert expected != reference
+        
+        result = archive.select(**query, **{bound: limit}, date_strict=date_strict)
+    
+    assert sorted(result) == expected
