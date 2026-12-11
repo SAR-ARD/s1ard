@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
-from s1ard.search import STACParquetArchive, _filter_s1_duplicates
+from s1ard.search import STACParquetArchive, _classify_s1_slicing, _filter_s1_duplicates
 
 
 OLDER = '2020-07-09T01:00:00Z'
@@ -187,3 +187,177 @@ def test_parquet_archive_delegates_duplicate_filtering():
 
     filter_duplicates.assert_called_once_with(values)
     assert result is expected
+
+
+def test_filter_preserves_input_and_output_structure():
+    original = _scene('9550')
+    second = _scene('9551', offset=23)
+    reprocessed = _scene('304A')
+    third = _scene('9552', offset=46)
+    values = _scene_frame(
+        (original, 1, 3, OLDER), (second, 2, 3, OLDER),
+        (reprocessed, 1, 3, NEWER), (third, 3, 3, OLDER),
+    )
+    values.insert(0, 'archive_tier', pd.Categorical(['cold', 'hot', 'hot', 'cold']))
+    values.index = pd.Index([7, 42, 91, 7], name='catalog_row')
+    before = values.copy(deep=True)
+
+    result = _filter_s1_duplicates(values)
+
+    pd.testing.assert_frame_equal(values, before)
+    pd.testing.assert_frame_equal(result, before.iloc[[1, 2, 3]])
+
+
+def test_empty_input_preserves_schema():
+    values = _scene_frame(slicing_dtype='float64')
+    values['archive_tier'] = pd.Categorical([], categories=['cold', 'hot'])
+    values.index = pd.Index([], dtype='int64', name='catalog_row')
+    before = values.copy(deep=True)
+
+    result = _filter_s1_duplicates(values)
+
+    pd.testing.assert_frame_equal(values, before)
+    pd.testing.assert_frame_equal(result, before)
+
+
+@pytest.mark.parametrize(
+    'column', ['scene', 'sensor', 'frameNumber', 'slice_number', 'total_slices', 'processing_date'],
+)
+def test_missing_required_column(column):
+    values = _scene_frame().drop(columns=column)
+
+    with pytest.raises(ValueError, match=f'Missing required Sentinel-1 columns: {column}'):
+        _filter_s1_duplicates(values)
+
+
+@pytest.mark.parametrize(
+    ('number', 'total', 'expected'), [
+        (1, 3, 'regular'),
+        (3, 3, 'regular'),
+        (0, 0, 'nrt'),
+        (None, None, 'unsliced'),
+        (None, 3, 'unknown'),
+        (1, None, 'unknown'),
+        (0, 3, 'unknown'),
+        (1, 0, 'unknown'),
+        (-1, 3, 'unknown'),
+        (1, -3, 'unknown'),
+        (1.5, 3, 'unknown'),
+        (1, 2.5, 'unknown'),
+        (4, 3, 'unknown'),
+        (float('inf'), 3, 'unknown'),
+        (2**53 + 1, float(2**53), 'unknown'),
+        ('invalid', None, 'unknown'),
+        (False, 0, 'unknown'),
+    ],
+)
+def test_slicing_classification(number, total, expected):
+    values = pd.DataFrame(
+        {'slice_number': [number], 'total_slices': [total]}, index=[42],
+    )
+
+    result = _classify_s1_slicing(values)
+
+    pd.testing.assert_series_equal(result, pd.Series([expected], index=values.index, dtype=object))
+
+
+@pytest.mark.parametrize('slicing_dtype', ['Int64', 'float64'])
+def test_slicing_classification_with_nullable_metadata(slicing_dtype):
+    values = pd.DataFrame(
+        {'slice_number': [1, 0, None, None, 1, 0], 'total_slices': [2, 0, None, 2, None, None]},
+        dtype=slicing_dtype,
+    )
+
+    result = _classify_s1_slicing(values)
+
+    assert result.tolist() == ['regular', 'nrt', 'unsliced', 'unknown', 'unknown', 'unknown']
+
+
+@pytest.mark.parametrize('slicing_dtype', ['Int64', 'float64'])
+def test_unknown_slicing_does_not_supersede_nrt(slicing_dtype):
+    nrt = _scene('9550')
+    partial = _scene('304A', offset=23)
+    out_of_range = _scene('304B', offset=46)
+    values = _scene_frame(
+        (nrt, 0, 0, OLDER), (partial, 0, None, NEWER), (out_of_range, 3, 2, NEWER),
+        slicing_dtype=slicing_dtype,
+    )
+    before = values.copy(deep=True)
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), before)
+
+
+def test_unknown_slicing_does_not_influence_dominant_configuration():
+    original = _scene('9550')
+    reprocessed = _scene('304A')
+    unknown = [
+        _scene(product_id, offset=23 * offset, polarization='SV')
+        for offset, product_id in enumerate(['9551', '9552', '9553'], start=1)
+    ]
+    values = _scene_frame(
+        (original, 1, 2, OLDER), (reprocessed, 1, 2, NEWER),
+        *((scene, 3, 2, NEWEST) for scene in unknown),
+    )
+
+    result = _filter_s1_duplicates(values)
+
+    assert sorted(result['scene']) == sorted([reprocessed, *unknown])
+
+
+@pytest.mark.parametrize(
+    'dates', [
+        [pd.Timestamp('2020-07-10T00:00:00Z'), pd.Timestamp('2020-07-10T01:30:00Z')],
+        [pd.Timestamp('2020-07-10T00:00:00'), pd.Timestamp('2020-07-10T01:30:00')],
+        [pd.Timestamp('2020-07-10T02:00:00+02:00'), pd.Timestamp('2020-07-09T23:30:00-02:00')],
+        ['2020-07-10T02:00:00+02:00', '2020-07-09T23:30:00.000-02:00'],
+        [pd.Timestamp('2020-07-10T00:00:00'), '2020-07-09T23:30:00.000-02:00'],
+    ],
+    ids=['utc-aware', 'naive', 'different-offsets', 'iso-strings', 'mixed'],
+)
+def test_processing_date_normalization(dates):
+    original = _scene('9550')
+    reprocessed = _scene('304A')
+    values = _scene_frame((original, 1, 2, OLDER), (reprocessed, 1, 2, NEWER))
+    values['processing_date'] = dates
+    expected = values.iloc[[1]].copy()
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), expected)
+
+
+def test_missing_processing_dates():
+    first = _scene('9550')
+    second = _scene('9551', offset=23)
+    third = _scene('9552', offset=46)
+    values = _scene_frame((first, 1, 3, OLDER), (second, 2, 3, OLDER), (third, 3, 3, OLDER))
+    values['processing_date'] = [None, OLDER, pd.NaT]
+    before = values.copy(deep=True)
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), before)
+
+
+@pytest.mark.parametrize('date', ['not-a-date', '', 'today', 123])
+def test_invalid_processing_date(date):
+    values = _scene_frame((_scene('9550'), 1, 2, OLDER))
+    values['processing_date'] = date
+
+    with pytest.raises(ValueError, match='Invalid .*processing_date'):
+        _filter_s1_duplicates(values)
+
+
+@pytest.mark.parametrize('column', ['sensor', 'frameNumber'])
+def test_missing_datatake_identity(column):
+    original = _scene('9550')
+    reprocessed = _scene('304A')
+    nrt = _scene('9551', offset=60, frame_number='03DDAB')
+    first_missing = _scene('9552', offset=60, frame_number='03DDAB', polarization='SV')
+    second_missing = _scene('304B', offset=60, frame_number='03DDAB', polarization='SV')
+    missing_nrt = _scene('9553', offset=61, frame_number='03DDAB')
+    values = _scene_frame(
+        (original, 1, 2, OLDER), (reprocessed, 1, 2, NEWER), (nrt, 0, 0, OLDER),
+        (first_missing, 1, 2, OLDER), (second_missing, 1, 2, NEWER),
+        (missing_nrt, 0, 0, NEWER),
+    )
+    values.loc[3:, column] = None
+    expected = values.iloc[1:].copy()
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), expected)

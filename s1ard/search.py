@@ -5,8 +5,8 @@ import re
 import duckdb
 import pandas as pd
 from pathlib import Path
-from datetime import datetime
-from dateutil.parser import parse as dateparse
+from datetime import date, datetime
+from dateutil.parser import isoparse, parse as dateparse
 from pystac_client import Client
 from pystac_client.stac_api_io import StacApiIO
 from spatialist.vector import Vector
@@ -24,49 +24,110 @@ import logging
 log = logging.getLogger('s1ard')
 
 
+def _classify_s1_slicing(
+        values: pd.DataFrame
+) -> pd.Series:
+    """
+    Classify the required `slice_number` and `total_slices` columns per row.
+
+    Integers and integral floats represent the same slicing numbers. Two
+    positive integers with slice number at most the total are `regular`.
+    Two zeros are `nrt`, two missing values are `unsliced`, and all other
+    combinations are `unknown`. Invalid values count as present. The result
+    preserves the input index, and classification does not modify the input.
+    """
+    def is_integer(value: Any) -> bool:
+        return pd.api.types.is_integer(value) or (
+            pd.api.types.is_float(value) and value.is_integer()
+        )
+
+    def classify(number: Any, total: Any, both_missing: bool) -> str:
+        if both_missing:
+            return 'unsliced'
+        if is_integer(number) and is_integer(total):
+            if 0 < int(number) <= int(total):
+                return 'regular'
+            if number == total == 0:
+                return 'nrt'
+        return 'unknown'
+
+    numbers = values['slice_number']
+    totals = values['total_slices']
+    both_missing = numbers.isna() & totals.isna()
+    return pd.Series(
+        (classify(number, total, missing)
+         for number, total, missing in zip(numbers, totals, both_missing)),
+        index=values.index, dtype=object,
+    )
+
+
 def _filter_s1_duplicates(
         values: pd.DataFrame
 ) -> pd.DataFrame:
     """
-    Filter duplicate entries from the search result based on slicing semantics,
-    product type and processing history.
+    Filter duplicate Sentinel-1 products without modifying the input.
 
-    The filtering logic distinguishes between three different slicing regimes
-    for applying deduplication:
+    The required columns are `scene`, `sensor`, `frameNumber`, `slice_number`,
+    `total_slices`, and `processing_date`. An internal copy uses a positional
+    index, integer slicing keys, and UTC-aware processing dates. Timestamps
+    and ISO-formatted date strings without an offset are interpreted as UTC.
+    Missing dates become NaT, and malformed dates raise an error.
 
-    1. Unsliced datatakes
-       - `slice_number` is missing / NA
-       - These datatakes are treated as single, indivisible units.
-       - No deduplication is currently applied (future logic may use
-         acquisition-time overlap instead).
-       - example: S1C_003EAB 2025-04-19
+    Regular slices have positive integer slicing values with slice number
+    at most the total. For duplicate regular slices, the algorithm keeps the
+    last processed candidate of the dominant product configuration. NRT
+    slices have two zeros and are superseded by regular slices from the same
+    datatake regardless of processing date. Unsliced products have two
+    missing slicing values. Unknown products have any other combination.
 
-    2. NRT slicing (near–real-time slicing)
-       - `slice_number == 0` and `total_slices == 0`
-       - NRT products are kept unless the same datatake is later processed
-         with proper slicing, in which case obsolete NRT products are removed.
-
-    3. Regular slicing
-       - `slice_number` is defined and not part of the NRT case
-       - True slicing where each slice is a distinct logical product.
-       - If multiple products exist for the same slice, the one having
-         the dominant product type and processed last is kept.
-
-    Parameters
-    ----------
-    values:
-        Search result table containing at least the following columns:
-        - sensor
-        - frameNumber
-        - slice_number
-        - total_slices
-        - processing_date
+    Unsliced and unknown products, and products missing either sensor or
+    datatake identifier, are retained without datatake-based deduplication.
 
     Returns
     -------
-        Filtered DataFrame with obsolete duplicate rows removed.
+    pandas.DataFrame
+        Selected original rows in input order, with their index labels,
+        column order, dtypes, and any additional columns preserved.
     """
-    dt_dtype = values["processing_date"].dtype
+    datatake_keys = ["sensor", "frameNumber"]
+    slicing_keys = ["slice_number", "total_slices"]
+    dup_keys = datatake_keys + slicing_keys
+    required = ["scene", *dup_keys, "processing_date"]
+    missing = [column for column in required if column not in values.columns]
+    if missing:
+        raise ValueError(f"Missing required Sentinel-1 columns: {', '.join(missing)}")
+
+    work = values.loc[:, required].copy()
+    work.index = pd.RangeIndex(len(work))
+
+    def parse_date(value: Any) -> pd.Timestamp:
+        if isinstance(value, str):
+            # Validate the ISO format and let pandas preserve timestamp precision.
+            isoparse(value)
+        elif not isinstance(value, date) and not pd.api.types.is_datetime64_dtype(type(value)):
+            raise ValueError(f"expected a timestamp or ISO-formatted string, got {value!r}")
+        return pd.to_datetime(value, utc=True)
+
+    dates = work["processing_date"]
+    try:
+        if not pd.api.types.is_datetime64_any_dtype(dates.dtype):
+            dates = dates.map(parse_date, na_action="ignore")
+        work["processing_date"] = pd.to_datetime(dates, utc=True)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid processing_date: {exc}") from exc
+    dt_dtype = work["processing_date"].dtype
+
+    slicing = _classify_s1_slicing(work)
+    valid = slicing.isin(["regular", "nrt"])
+    for column in slicing_keys:
+        work[column] = pd.Series(
+            (int(value) if is_valid else value for value, is_valid in zip(work[column], valid)),
+            index=work.index, dtype=object,
+        )
+
+    identified = work[datatake_keys].notna().all(axis=1)
+    sliced = slicing.eq("regular") & identified
+    nrt_sliced = slicing.eq("nrt") & identified
 
     #######################################################################
     # add the product type as separate column, e.g. 'S1A_IW_GRDH_1SDV'
@@ -75,55 +136,41 @@ def _filter_s1_duplicates(
     def product_type(scene: pd.Series) -> pd.Series:
         return scene.map(lambda s: Path(s).name[:16])
 
-    values["_product_type"] = product_type(values["scene"])
+    work["_product_type"] = product_type(work.loc[sliced, "scene"])
     #######################################################################
-    # Classify each row into one of the slicing regimes.
-    nrt_sliced = (values["slice_number"] == 0) & (values["total_slices"] == 0)
-    unsliced = values["slice_number"].isna()  # Example: S1C 03EAB (2025-04-19)
-    sliced = ~(nrt_sliced | unsliced)
-    #######################################################################
-    # Define grouping keys:
-    # - datatake_keys: Identify a datatake independent of slicing
-    # - dup_keys: Identify a specific slice of a datatake
-    datatake_keys = ["sensor", "frameNumber"]
-    dup_keys = ["sensor", "frameNumber", "slice_number", "total_slices"]
-
     # total_slices is included as deduplication key because some datatakes
     # are split and slice_number and total_slices reset at the split.
     # Example: S1C 05429 (2025-05-28)
     #######################################################################
     # determine the dominant product type
-    values["_dominant_product_type"] = (
-        values.loc[sliced]
+    work["_dominant_product_type"] = (
+        work.loc[sliced]
         .groupby(datatake_keys)["_product_type"]
         .transform(lambda s: s.value_counts().idxmax())
     )
 
     # is the product type compatible with the dominant one?
     type_compatible = (
-            values["_product_type"] == values["_dominant_product_type"]
+            work["_product_type"] == work["_dominant_product_type"]
     )
     #######################################################################
     # Determine whether a datatake ever has proper slicing.
-    # This is used to decide whether NRT products should be considered
-    # obsolete (i.e. superseded by later properly sliced processing).
+    # Proper slicing supersedes NRT slicing regardless of processing date.
     # The result is a boolean Series aligned to the full DataFrame index.
     has_proper_slices = (
-        values.assign(_sliced=sliced)
+        work.loc[identified, datatake_keys].assign(_sliced=sliced)
         .groupby(datatake_keys)["_sliced"]
         .transform("any")
-        .reindex(values.index)
+        .reindex(work.index, fill_value=False)
     )
     #######################################################################
     # For datatakes with proper slicing, compute the most recent
     # processing date of any sliced product belonging to that datatake.
-    # This is later used to decide whether an NRT product is obsolete
-    # relative to a newer sliced processing.
     # Preallocating the Series with the correct datetime dtype avoids
     # timezone-related assignment issues.
-    latest_sliced_per_dt = pd.Series(pd.NaT, index=values.index, dtype=dt_dtype)
+    latest_sliced_per_dt = pd.Series(pd.NaT, index=work.index, dtype=dt_dtype)
     latest_sliced_per_dt.loc[sliced] = (
-        values.loc[sliced]
+        work.loc[sliced]
         .groupby(datatake_keys)["processing_date"]
         .transform("max")
     )
@@ -142,14 +189,14 @@ def _filter_s1_duplicates(
     # - `has_duplicate`: Flags slice groups that appear more than once
     # Both Series are preallocated to the full index to guarantee
     # alignment-safe boolean logic.
-    latest = pd.Series(pd.NaT, index=values.index, dtype=dt_dtype)
-    has_duplicate = pd.Series(False, index=values.index)
+    latest = pd.Series(pd.NaT, index=work.index, dtype=dt_dtype)
+    has_duplicate = pd.Series(False, index=work.index)
 
     #######################################################################
     # For properly sliced data, compute the most recent processing
-    # date per (sensor, frameNumber, slice_number).
+    # date per (sensor, frameNumber, slice_number, total_slices).
     latest.loc[sliced] = (
-        values.loc[sliced]
+        work.loc[sliced]
         .groupby(dup_keys)["processing_date"]
         .transform("max")
     )
@@ -158,7 +205,7 @@ def _filter_s1_duplicates(
     # Only slices that appear more than once are candidates for
     # deduplication; unique slices are always kept.
     has_duplicate.loc[sliced] = (
-        values.loc[sliced]
+        work.loc[sliced]
         .groupby(dup_keys)["processing_date"]
         .transform("size")
         .gt(1)
@@ -170,7 +217,7 @@ def _filter_s1_duplicates(
     #   - the processing is NOT the most recent one for that slice
     #   - the product type is not the dominant one
     best_idx = (
-        values.loc[sliced & type_compatible]
+        work.loc[sliced & type_compatible]
         .sort_values("processing_date")
         .groupby(dup_keys)
         .tail(1)
@@ -180,14 +227,14 @@ def _filter_s1_duplicates(
     drop_sliced = (
             sliced &
             has_duplicate &
-            ~values.index.isin(best_idx)
+            ~work.index.isin(best_idx)
     )
     #######################################################################
     # Summary logging
 
     # Datatakes affected by obsolete NRT products
     nrt_affected = (
-        values.loc[drop_nrt, datatake_keys]
+        work.loc[drop_nrt, datatake_keys]
         .drop_duplicates()
     )
     nrt_affected = [f"{r.sensor}_{r.frameNumber}"
@@ -197,7 +244,7 @@ def _filter_s1_duplicates(
 
     # Datatakes affected by slice deduplication
     sliced_affected = (
-        values.loc[drop_sliced, datatake_keys]
+        work.loc[drop_sliced, datatake_keys]
         .drop_duplicates()
     )
     sliced_affected = [f"{r.sensor}_{r.frameNumber}"
@@ -205,13 +252,12 @@ def _filter_s1_duplicates(
     if len(sliced_affected) > 0:
         print('regularly sliced datatakes affected by duplication:', sliced_affected)
     #######################################################################
-    # Combine both deletion rules (obsolete NRT + slice duplicates)
-    # and remove all marked rows in one bulk operation.
-    to_drop = values.index[drop_nrt | drop_sliced]
-    out = values.drop(index=to_drop)
-
-    log.debug(f"removed {len(to_drop)} duplicate(s)")
-    return out
+    # Apply the positional mask to the original rows and their full schema.
+    to_drop = drop_nrt | drop_sliced
+    log.debug(f"removed {to_drop.sum()} duplicate(s)")
+    if to_drop.any():
+        return values.iloc[work.index[~to_drop]]
+    return values.iloc[:]
 
 
 class STACArchive(SceneArchive):
