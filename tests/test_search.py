@@ -307,3 +307,38 @@ def test_invalid_return_value(archive_setup):
 )
 def test_empty_results(archive_setup, return_value):
     assert _select_return_values(archive_setup, return_value, sensor='S1B') == []
+
+
+DATATAKE_QUERY = {
+    'sensor': 'S1A', 'product': 'GRD', 'acquisition_mode': 'IW',
+    'mindate': '20200708T182640', 'maxdate': '20200708T182715',
+    'date_strict': True, 'return_value': ['frameNumber', 'mindate', 'maxdate'],
+}
+EXPECTED_DATATAKE = [('03DDAA', '20200708T182643', '20200708T182708')]
+
+
+def test_datatake_filter(archive_setup):
+    archive, search_options, _ = archive_setup
+    query = {**DATATAKE_QUERY, **search_options}
+
+    with archive:
+        matching = archive.select(frameNumber='03DDAA', **query)
+        excluded = archive.select(frameNumber='03DDAB', **query)
+
+    assert sorted(matching) == EXPECTED_DATATAKE
+    assert excluded == []
+
+
+@pytest.mark.parametrize(
+    'archive_setup', [ASFArchive, STACArchive, STACParquetArchive], indirect=True,
+)
+def test_datatake_integer(archive_setup):
+    archive, search_options, _ = archive_setup
+    query = {**DATATAKE_QUERY, **search_options}
+
+    with archive:
+        hexadecimal = archive.select(frameNumber='03DDAA', **query)
+        integer = archive.select(frameNumber=0x03DDAA, **query)
+
+    assert sorted(hexadecimal) == EXPECTED_DATATAKE
+    assert sorted(integer) == EXPECTED_DATATAKE
