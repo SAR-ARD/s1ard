@@ -261,3 +261,49 @@ def test_spatial_multiple_features(archive_setup):
     with archive, wkt2vector(features, srs=4326) as vector:
         with pytest.raises(RuntimeError, match='one feature'):
             archive.select(vectorobject=vector, **SPATIAL_QUERY, **search_options)
+
+
+def _select_return_values(archive_setup, return_value, sensor='S1A'):
+    archive, search_options, _ = archive_setup
+    with archive:
+        return archive.select(
+            sensor=sensor, product='GRD', acquisition_mode='IW',
+            mindate='20200708T182640', maxdate='20200708T182715',
+            date_strict=True, return_value=return_value, **search_options,
+        )
+
+
+def test_return_value_order(archive_setup):
+    fields = [
+        'maxdate',
+        'frameNumber',
+        'acquisition_mode',
+        'sensor',
+        'mindate',
+        'product',
+    ]
+    
+    assert _select_return_values(archive_setup, fields) == [
+        ('20200708T182708', '03DDAA', 'IW', 'S1A', '20200708T182643', 'GRD'),
+    ]
+
+
+@pytest.mark.parametrize(
+    'return_value',
+    ['product', ['product']],
+    ids=['string', 'list'],
+)
+def test_single_return_value(archive_setup, return_value):
+    assert _select_return_values(archive_setup, return_value) == ['GRD']
+
+
+def test_invalid_return_value(archive_setup):
+    with pytest.raises(ValueError):
+        _select_return_values(archive_setup, 'unsupported_field')
+
+
+@pytest.mark.parametrize(
+    'return_value', ['product', ['product', 'sensor']], ids=['single', 'multiple'],
+)
+def test_empty_results(archive_setup, return_value):
+    assert _select_return_values(archive_setup, return_value, sensor='S1B') == []
