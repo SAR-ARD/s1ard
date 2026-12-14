@@ -1,6 +1,6 @@
 import logging
 from datetime import datetime, timedelta
-from pathlib import PurePosixPath
+from pathlib import PureWindowsPath
 from unittest.mock import patch
 
 import pandas as pd
@@ -16,11 +16,12 @@ NEWEST = '2020-07-11T01:00:00Z'
 
 def _scene(
     product_id, *, offset=0, sensor='S1A', frame_number='03DDAA', polarization='DV',
-    mode='IW', product='GRDH',
+    mode='IW', product='GRDH', stop_offset=0, orbit=None,
 ):
     start = datetime(2020, 7, 8, 18, 26, 43) + timedelta(seconds=offset)
-    stop = start + timedelta(seconds=25)
-    orbit = {'S1A': '033367', 'S1B': '022382'}[sensor]
+    stop = start + timedelta(seconds=25 + stop_offset)
+    if orbit is None:
+        orbit = {'S1A': '033367', 'S1B': '022382'}[sensor]
     return (
         f'/catalog/{sensor}_{mode}_{product}_1S{polarization}_'
         f'{start:%Y%m%dT%H%M%S}_{stop:%Y%m%dT%H%M%S}_{orbit}_{frame_number}_{product_id}.SAFE'
@@ -31,7 +32,7 @@ def _scene_frame(*rows, slicing_dtype='Int64'):
     frame = pd.DataFrame(
         rows, columns=['scene', 'slice_number', 'total_slices', 'processing_date'],
     )
-    names = frame['scene'].map(lambda scene: PurePosixPath(scene).name)
+    names = frame['scene'].map(lambda scene: PureWindowsPath(scene).name)
     frame['sensor'] = names.str[:3]
     frame['frameNumber'] = names.str.split('_').str[-2]
     frame['processing_date'] = pd.to_datetime(frame['processing_date'], utc=True)
@@ -348,8 +349,11 @@ def test_invalid_processing_date(date):
         _filter_s1_duplicates(values)
 
 
-@pytest.mark.parametrize('column', ['sensor', 'frameNumber'])
-def test_missing_datatake_identity(column):
+@pytest.mark.parametrize(
+    'columns', [['sensor'], ['frameNumber'], ['sensor', 'frameNumber']],
+    ids=['missing-sensor', 'missing-frame-number', 'missing-both'],
+)
+def test_missing_datatake_identity(columns):
     original = _scene('9550')
     reprocessed = _scene('304A')
     nrt = _scene('9551', offset=60, frame_number='03DDAB')
@@ -361,8 +365,10 @@ def test_missing_datatake_identity(column):
         (first_missing, 1, 2, OLDER), (second_missing, 1, 2, NEWER),
         (missing_nrt, 0, 0, NEWER),
     )
-    values.loc[3:, column] = None
-    expected = values.iloc[1:].copy()
+    values.loc[3:, columns] = None
+    # Fallback removes only the older SV acquisition. The missing identity
+    # stays missing, and neither of these SV rows can supersede an NRT row.
+    expected = values.iloc[[1, 2, 4, 5]].copy()
 
     pd.testing.assert_frame_equal(_filter_s1_duplicates(values), expected)
 
@@ -618,3 +624,219 @@ def test_missing_or_unrecognized_scene_names_do_not_participate(unknown_scene):
 
     pd.testing.assert_frame_equal(result, before.iloc[[0, 2, 3, 4, 5, 6, 7]])
     pd.testing.assert_frame_equal(values, before)
+
+
+
+def test_reprocessed_unsliced_acquisition_keeps_latest():
+    original = _scene('9550')
+    reprocessed = _scene('304A')
+    distinct = _scene('9551', offset=23)
+    values = _scene_frame(
+        (original, None, None, OLDER), (distinct, None, None, OLDER),
+        (reprocessed, None, None, NEWER),
+    )
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[1, 2]])
+
+
+@pytest.mark.parametrize(
+    ('number', 'total'), [(None, 2), (1, None), (3, 2), (1.5, 2)],
+    ids=['missing-number', 'missing-total', 'out-of-range', 'fractional'],
+)
+def test_unknown_slicing_falls_back_to_acquisition_time(number, total):
+    original = _scene('9550')
+    reprocessed = _scene('304A')
+    distinct = _scene('9551', offset=1)
+    values = _scene_frame(
+        (original, number, total, OLDER), (reprocessed, number, total, NEWER),
+        (distinct, number, total, OLDER),
+        slicing_dtype='float64',
+    )
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[1, 2]])
+
+
+def test_nrt_only_deduplicates_versions_of_same_acquisition():
+    original = _scene('9550')
+    reprocessed = _scene('304A')
+    distinct = _scene('9551', offset=1)
+    values = _scene_frame((original, 0, 0, OLDER), (reprocessed, 0, 0, NEWER), (distinct, 0, 0, OLDER))
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[1, 2]])
+
+
+@pytest.mark.parametrize(
+    'options', [
+        {'sensor': 'S1B', 'orbit': '033367'},
+        {'mode': 'EW'},
+        {'product': 'SLC_'},
+        {'product': 'GRDM'},
+        {'polarization': 'SV'},
+        {'offset': 1, 'stop_offset': -1},
+        {'stop_offset': 1},
+        {'orbit': '033368'},
+        {'frame_number': '03DDAB'},
+    ],
+    ids=['platform', 'mode', 'product', 'resolution', 'polarization', 'start', 'stop', 'orbit', 'datatake'],
+)
+def test_fallback_identity_keeps_distinct_acquisitions(options):
+    first = _scene('9550')
+    second = _scene('304A', **options)
+    values = _scene_frame((first, None, None, OLDER), (second, None, None, NEWER))
+    # Fallback must use the identifiers in the names even if the table agrees.
+    values['sensor'] = 'S1A'
+    values['frameNumber'] = '03DDAA'
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values)
+
+
+@pytest.mark.parametrize('suffix', ['.SAFE', '.zip', ''], ids=['safe', 'zip', 'bare'])
+def test_fallback_identity_ignores_path_and_extension(suffix):
+    original = _scene('9550')
+    product = PureWindowsPath(_scene('304A')).stem
+    reprocessed = str(PureWindowsPath('C:/other/catalog') / f'{product}{suffix}')
+    values = _scene_frame((original, None, None, OLDER), (reprocessed, None, None, NEWER))
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[1]])
+
+
+@pytest.mark.parametrize('other_date', [OLDER, None], ids=['older', 'missing'])
+def test_fallback_prefers_known_and_recent_processing_dates(other_date):
+    older = _scene('0001')
+    newest = _scene('9550')
+    values = _scene_frame((older, None, None, other_date), (newest, None, None, NEWER))
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[1]])
+
+
+@pytest.mark.parametrize('processing_date', [OLDER, None], ids=['identical-dates', 'missing-dates'])
+@pytest.mark.parametrize('reverse', [False, True], ids=['forward', 'reverse'])
+def test_fallback_breaks_processing_date_ties_by_scene_path(processing_date, reverse):
+    smallest = _scene('9550').replace('/catalog/', '/a/')
+    largest = _scene('0001').replace('/catalog/', '/z/')
+    values = _scene_frame((smallest, None, None, processing_date), (largest, None, None, processing_date))
+    if reverse:
+        values = values.iloc[::-1]
+
+    assert _filter_s1_duplicates(values)['scene'].tolist() == [smallest]
+
+
+def test_fallback_breaks_exact_tie_by_input_position():
+    scene = _scene('9550')
+    values = _scene_frame((scene, None, None, None), (scene, None, None, None))
+    values['archive_tier'] = ['cold', 'hot']
+    values.index = [91, 42]
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[0]])
+
+
+def test_single_retained_regular_slice_supersedes_exact_fallback_duplicates():
+    regular_old = _scene('9550')
+    regular = _scene('304A')
+    unsliced = _scene('304B')
+    unknown = _scene('304C')
+    values = _scene_frame(
+        (regular_old, 1, 2, OLDER), (unsliced, None, None, NEWEST),
+        (regular, 1, 2, NEWER), (unknown, 1, None, NEWEST),
+    )
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[2]])
+
+
+@pytest.mark.parametrize(
+    ('number', 'total'), [(2, 2), (1, 3)], ids=['different-slice-number', 'different-total'],
+)
+def test_ambiguous_fallback_match_keeps_distinct_regular_slices(number, total):
+    first = _scene('9550')
+    second = _scene('9551')
+    fallback_old = _scene('304A')
+    fallback = _scene('304B')
+    values = _scene_frame(
+        (first, 1, 2, OLDER), (fallback_old, None, None, OLDER),
+        (second, number, total, NEWER), (fallback, None, None, NEWEST),
+    )
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[0, 2, 3]])
+
+
+def test_regular_slice_does_not_match_fallback_of_another_configuration():
+    regular = _scene('9550')
+    fallback = _scene('304A', polarization='SV')
+    values = _scene_frame((regular, 1, 2, OLDER), (fallback, None, None, NEWER))
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values)
+
+
+def test_fallback_does_not_match_discarded_regular_slice():
+    discarded = _scene('9550')
+    replacement = _scene('304A', offset=1)
+    fallback = _scene('304B')
+    values = _scene_frame(
+        (discarded, 1, 2, OLDER), (replacement, 1, 2, NEWER), (fallback, None, None, NEWEST),
+    )
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[1, 2]])
+
+
+def test_superseded_nrt_does_not_participate_in_fallback_ranking():
+    nrt = _scene('9550', polarization='SV')
+    fallback = _scene('304A', polarization='SV')
+    regular = _scene('304B', offset=23)
+    values = _scene_frame((nrt, 0, 0, NEWEST), (fallback, None, None, OLDER), (regular, 1, 2, NEWER))
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[1, 2]])
+
+
+@pytest.mark.parametrize(
+    ('original', 'malformed'), [
+        ('20200708T182643', '20200230T182643'),
+        ('20200708T182708', '20200708T246708'),
+        ('20200708T182708', '20200708T182642'),
+    ],
+    ids=['invalid-start', 'invalid-stop', 'reversed-interval'],
+)
+def test_fallback_retains_unreliable_acquisition_times(original, malformed):
+    first = _scene('9550').replace(original, malformed)
+    second = _scene('304A').replace(original, malformed)
+    values = _scene_frame((first, None, None, OLDER), (second, None, None, NEWER))
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values)
+
+
+@pytest.mark.parametrize('scene', [None, '/catalog/S1A_IW_GRDH_1SDV_invalid.SAFE'])
+def test_fallback_retains_missing_or_unrecognized_scene_names(scene):
+    values = _scene_frame(
+        (_scene('9550'), None, None, OLDER), (_scene('304A'), None, None, NEWER),
+    )
+    values['scene'] = scene
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values)
+
+
+def test_fallback_preserves_input_schema_and_is_idempotent():
+    values = _scene_frame(
+        (_scene('9550'), None, None, OLDER), (_scene('9551', offset=23), 1, 2, OLDER),
+        (_scene('304A'), None, None, NEWER), (_scene('304B', offset=23), 1, 2, NEWER),
+        (_scene('9552', offset=46), 2, 2, OLDER),
+    )
+    values.insert(0, 'archive_tier', pd.Categorical(['cold', 'cold', 'hot', 'hot', 'cold']))
+    values.index = pd.Index([7, 42, 42, 91, 7], name='catalog_row')
+    before = values.copy(deep=True)
+
+    result = _filter_s1_duplicates(values)
+
+    pd.testing.assert_frame_equal(values, before)
+    pd.testing.assert_frame_equal(result, before.iloc[[2, 3, 4]])
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(result), result)
+
+
+def test_acquisition_time_fallback_logs_at_debug_level(caplog, capsys):
+    values = _scene_frame(
+        (_scene('9550'), None, None, OLDER), (_scene('304A'), None, None, NEWER),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger='s1ard'):
+        _filter_s1_duplicates(values)
+
+    assert capsys.readouterr().out == ''
+    assert ('s1ard', logging.DEBUG, 'removed 1 duplicate(s) by acquisition-time fallback') in caplog.record_tuples

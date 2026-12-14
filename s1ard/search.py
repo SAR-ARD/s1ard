@@ -62,27 +62,30 @@ def _classify_s1_slicing(
     )
 
 
-def _s1_product_identity(scene: Any) -> tuple[str | None, str | None]:
+def _s1_product_identity(scene: Any) -> tuple[str | None, ...]:
     """
-    Return the family and 16-character configuration of a Sentinel-1 scene.
+    Extract the family, configuration, start, stop, orbit and datatake.
 
     Validate the basename using the SAFE naming pattern. The family uses
     the platform, mode code (swath for stripmap), and basic product type.
-    Missing or unrecognized names have neither a family nor a configuration.
+    The configuration is the full 16-character prefix. Acquisition fields
+    are returned as encoded in the name. Missing or unrecognized names
+    have no identity.
     """
     try:
         # Scene paths in a catalog can use either path separator.
         basename = PureWindowsPath(scene).name
     except TypeError:
-        return None, None
+        return (None,) * 6
 
     product_id = re.sub(r'\.(?:safe|zip)$', '', basename, flags=re.IGNORECASE)
     match = re.fullmatch(s1_safe_pattern, f'{product_id}.SAFE')
     if match is None:
-        return None, None
+        return (None,) * 6
 
     platform, mode, product = match.group('sensor', 'beam', 'product')
-    return f'{platform}_{mode}_{product}', product_id[:16]
+    acquisition = match.group('start', 'stop', 'orbitNumber', 'dataTakeID')
+    return f'{platform}_{mode}_{product}', product_id[:16], *acquisition
 
 
 def _filter_s1_duplicates(
@@ -118,9 +121,22 @@ def _filter_s1_duplicates(
     same datatake and family regardless of processing date. Unsliced products
     have two missing slicing values. Unknown products have any other combination.
 
-    Unsliced and unknown products, products missing either datatake identifier
-    field, and products with missing or unrecognized scene names are retained
-    without datatake-based deduplication.
+    After slicing-based deduplication, surviving NRT, unsliced and unknown
+    products and products missing sensor or datatake metadata can be deduplicated
+    by exact acquisition identity. The fallback keys are the full configuration,
+    second-resolution start and stop times, absolute orbit number, and datatake
+    identifier encoded in the product name. These fields are used internally.
+    Fallback requires valid acquisition timestamps with start at or before stop.
+
+    Fallback ranks known processing dates before missing dates, newest first,
+    then the lexicographically smallest scene path and earliest input position.
+    A single retained regular slice supersedes all fallback rows of the same
+    identity. With no regular match or multiple regular groups, the best
+    fallback row survives. The fallback preserves every retained regular slice.
+
+    Missing or unrecognized scene names are retained. Fallback uses exact
+    acquisition identities from surviving rows, so shifted acquisitions and
+    acquisition times of discarded regular slices cannot match.
 
     Returns
     -------
@@ -164,10 +180,14 @@ def _filter_s1_duplicates(
             index=work.index, dtype=object,
         )
 
-    product_columns = ["_product_family", "_product_configuration"]
+    acquisition_keys = [
+        "_product_configuration", "_acquisition_start", "_acquisition_stop",
+        "_absolute_orbit", "_product_datatake",
+    ]
+    product_columns = ["_product_family", *acquisition_keys]
     work[product_columns] = pd.DataFrame(
-        [_s1_product_identity(scene) for scene in work.loc[valid, "scene"]],
-        index=work.index[valid], columns=product_columns,
+        [_s1_product_identity(scene) for scene in work["scene"]],
+        index=work.index, columns=product_columns,
     )
     identified = work[datatake_keys].notna().all(axis=1)
     sliced = slicing.eq("regular") & identified
@@ -241,8 +261,47 @@ def _filter_s1_duplicates(
     if len(sliced_affected) > 0:
         log.debug('regularly sliced datatakes affected by duplication: %s', sliced_affected)
     #######################################################################
-    # Apply the positional mask to the original rows and their full schema.
     to_drop = drop_nrt | drop_sliced
+
+    # Only surviving rows with recognized names can match by acquisition.
+    surviving = ~to_drop & work["_product_configuration"].notna()
+    if (surviving & ~sliced).any():
+        acquisitions = work.loc[surviving]
+        start = pd.to_datetime(
+            acquisitions["_acquisition_start"], format="%Y%m%dT%H%M%S", errors="coerce",
+        )
+        stop = pd.to_datetime(
+            acquisitions["_acquisition_stop"], format="%Y%m%dT%H%M%S", errors="coerce",
+        )
+        acquisitions = acquisitions.loc[start.notna() & stop.ge(start)]
+
+        # Each retained regular row represents one distinct regular slice group.
+        regular_count = (
+            acquisitions.assign(_regular=sliced)
+            .groupby(acquisition_keys)["_regular"]
+            .transform("sum")
+        )
+        fallback = acquisitions.loc[~sliced]
+        # Exactly one regular match replaces all fallback rows. Multiple
+        # matches are ambiguous, so keep the best fallback row in that case.
+        ranked = fallback.loc[regular_count.ne(1)].copy()
+        ranked["_scene_path"] = ranked["scene"].astype(str)
+        ranked["_position"] = ranked.index
+        best_fallback = (
+            ranked.sort_values(
+                ["processing_date", "_scene_path", "_position"],
+                ascending=[False, True, True],
+                na_position="last",
+            )
+            .drop_duplicates(acquisition_keys)
+            .index
+        )
+        drop_fallback = fallback.index.difference(best_fallback)
+        if len(drop_fallback):
+            log.debug("removed %s duplicate(s) by acquisition-time fallback", len(drop_fallback))
+            to_drop |= work.index.isin(drop_fallback)
+
+    # Apply the positional mask to the original rows and their full schema.
     log.debug(f"removed {to_drop.sum()} duplicate(s)")
     if to_drop.any():
         return values.iloc[work.index[~to_drop]]
