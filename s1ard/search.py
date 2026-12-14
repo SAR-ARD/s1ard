@@ -394,35 +394,6 @@ class STACArchive(SceneArchive):
         self.close()
     
     @staticmethod
-    def _filter_duplicates(
-            values: list[Any]
-    ) -> list[Any]:
-        tmp = sorted(values, key=lambda x: os.path.basename(x[-2]))
-        pattern = '([0-9A-Z_]{16})_([0-9T]{15})_([0-9T]{15})'
-        keep = []
-        i = 0
-        while i < len(tmp):
-            group = [tmp[i]]
-            base = os.path.basename(tmp[i][-2])
-            match1 = re.search(pattern, base).groups()
-            j = i + 1
-            while j < len(tmp):
-                base = os.path.basename(tmp[j][-2])
-                match2 = re.search(pattern, base).groups()
-                if match1 == match2:
-                    group.append(tmp[j])
-                    j += 1
-                else:
-                    break
-            if len(group) > 1:
-                tproc = [x[-1] for x in group]
-                keep.append(group[tproc.index(max(tproc))])
-            else:
-                keep.append(group[0])
-            i = j
-        return keep
-    
-    @staticmethod
     def _open_catalog(
         url: str,
         timeout: int,
@@ -452,10 +423,16 @@ class STACArchive(SceneArchive):
             return_value: str | list[str] = "scene",
             frameNumber: int | str | list[int | str] | None = None,
             check_exist: bool = True,
+            filter_duplicates: bool = True,
     ) -> list[str | bytes] | list[tuple[str | bytes]]:
         """
-        Select scenes from the catalog. Duplicates (same acquisition time) are filtered
-        by returning only the last processed product. Used STAC property keys:
+        Select scenes from the catalog. By default, :func:`_filter_s1_duplicates`
+        deduplicates Sentinel-1 products using slice metadata with exact
+        acquisition-time fallback. The optional `s1:processing_date` property takes
+        precedence over `created` when non-null. If both are missing or null,
+        the processing date is treated as missing.
+
+        Used STAC property keys:
 
         - platform
         - start_datetime
@@ -464,6 +441,9 @@ class STACArchive(SceneArchive):
         - sar:instrument_mode
         - sar:product_type
         - s1:datatake (custom)
+        - s1:slice_number (optional)
+        - s1:total_slices (optional)
+        - s1:processing_date (optional)
 
         Parameters
         ----------
@@ -502,6 +482,9 @@ class STACArchive(SceneArchive):
             Requires custom STAC key `s1:datatake`.
         check_exist
             check whether found files exist locally?
+        filter_duplicates
+            filter out reprocessed Sentinel-1 scenes and superseded NRT slices.
+            Set to False to return all matching scenes.
         
         Returns
         -------
@@ -515,6 +498,7 @@ class STACArchive(SceneArchive):
         pars = locals()
         del pars['date_strict']
         del pars['check_exist']
+        del pars['filter_duplicates']
         del pars['return_value']
         del pars['self']
         
@@ -595,7 +579,8 @@ class STACArchive(SceneArchive):
                                      filter=flt, max_items=None,
                                      **args)
         result = list(result.items())
-        out = []
+        rows = []
+        metadata_rows = []
         for item in result:
             assets = item.assets
             ref = assets[list(assets.keys())[0]]
@@ -628,20 +613,35 @@ class STACArchive(SceneArchive):
                 else:
                     raise ValueError(f"Invalid return value: {key}")
             
-            values.append(scene)
-            created = dateparse(item.properties['created'])
-            values.append(created)
-            
-            out.append(values)
-        
-        out = self._filter_duplicates(out)
-        
-        def reduce(i):
-            o = i[:-2]
-            return o[0] if len(o) == 1 else tuple(o)
-        
-        out = [reduce(x) for x in out]
-        return out
+            rows.append((scene, values[0] if len(values) == 1 else tuple(values)))
+            if filter_duplicates:
+                props = item.properties
+                platform = props.get("platform")
+                sensor_code = lookup_platform_reverse.get(platform) if isinstance(platform, str) else None
+                processing_date = props.get("s1:processing_date")
+                if processing_date is None:
+                    processing_date = props.get("created")
+                metadata_rows.append((
+                    scene, sensor_code, props.get("s1:datatake"),
+                    props.get("s1:slice_number"), props.get("s1:total_slices"), processing_date,
+                ))
+
+        if filter_duplicates:
+            metadata = pd.DataFrame(
+                metadata_rows,
+                columns=[
+                    "scene", "sensor", "frameNumber", "slice_number", "total_slices", "processing_date",
+                ],
+                dtype=object,
+            )
+            metadata = _filter_s1_duplicates(metadata)
+            positions = metadata.index
+        else:
+            positions = range(len(rows))
+
+        # Sort by basename, preserving catalog order for identical basenames.
+        order = sorted(positions, key=lambda position: (os.path.basename(rows[position][0]), position))
+        return [rows[position][1] for position in order]
 
 
 class STACParquetArchive(SceneArchive):
