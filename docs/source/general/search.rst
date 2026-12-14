@@ -202,12 +202,14 @@ See :meth:`cesard.search.ASFArchive.select`.
     print('\n'.join(selection))
 
 
+.. _sentinel-1-scene-deduplication:
+
 Sentinel-1 scene deduplication
 ------------------------------
 
 :meth:`s1ard.search.STACArchive.select` and :meth:`s1ard.search.STACParquetArchive.select`
-deduplicate Sentinel-1 scenes by default. Set ``filter_duplicates=False`` to keep
-all products matching the search filters.
+use a shared implementation to deduplicate Sentinel-1 scenes by default.
+Set ``filter_duplicates=False`` to keep all products matching the search filters.
 
 .. code-block:: python
 
@@ -257,17 +259,53 @@ catalog properties or Parquet columns.
 Known limitations
 ^^^^^^^^^^^^^^^^^
 
-* NRT supersession checks for regular slicing in the same datatake and family
-  without evaluating full temporal coverage. Different slicing schemes can
-  therefore leave overlapping products in the selection.
-* Configuration dominance uses the slices in the search result, which may
-  cover only part of the datatake. Different resolutions within the same
-  family can compete.
+* NRT supersession checks for regular slicing in the same datatake and
+  family without evaluating temporal coverage. An archive-wide audit
+  confirmed that this can discard acquisition intervals for which no
+  regular products are available.
+
+* Regular slice identities are not necessarily unique within a
+  datatake and product family. Independent acquisition or processing
+  segments can share identical slice numbers and total slice counts.
+  The current implementation can incorrectly discard products in
+  these cases.
+
+* Configuration dominance uses the slices in the search result,
+  which may cover only part of the datatake. Different resolutions
+  within the same family can compete. This constitutes configuration
+  harmonization rather than deduplication in the strict sense.
+
+* Deduplication decisions depend on the products available in the
+  search result. Acquisition coverage preservation is therefore not
+  guaranteed for spatially or temporally restricted searches.
+
 * Exact fallback uses the second-resolution timestamps encoded in product
   names. Shifted acquisition intervals cannot match. A match against a
   regular slice uses only surviving regular candidates.
+
 * The catalog creation date is an approximation when the actual product
   processing date is unavailable.
+
 * Backend equivalence applies to metadata that both can represent
   equivalently. The archives have backend-specific return fields, result
   ordering and binary geometry representations.
+
+Archive-wide validation
+^^^^^^^^^^^^^^^^^^^^^^^
+
+The shared deduplication implementation was evaluated against a
+GeoParquet snapshot containing approximately 3.79 million Sentinel-1
+GRD products from all four Sentinel-1 platforms.
+
+The audit compared the implementation against the operational legacy
+GeoParquet policy and independently evaluated temporal coverage and
+product configuration compatibility.
+
+The results demonstrate several improvements but also identify
+limitations requiring further development. Scientific equivalence
+in terms of spatial coverage and radiometric properties has not yet
+been established.
+
+See the `archive-wide deduplication audit
+<https://github.com/SAR-ARD/s1ard/blob/main/docs/development/s1_deduplication_audit.md>`_
+for detailed results, reproducible SQL queries and planned improvements.

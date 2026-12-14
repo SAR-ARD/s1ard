@@ -234,6 +234,10 @@ This option expects all STAC metadata queryable over option II to be stored in g
 See `stac-geoparquet <https://github.com/stac-utils/stac-geoparquet>`.
 Multiple geoparquet files may exist, which can be defined with ``parquet=/path/to/*parquet``.
 
+Both STAC-based search options use the same Sentinel-1 deduplication
+policy. See :ref:`sentinel-1-scene-deduplication` for details on
+product selection and known limitations.
+
 dem_type
 ++++++++
 
