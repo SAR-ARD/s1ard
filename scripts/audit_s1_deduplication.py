@@ -3,6 +3,7 @@
 Run with s1ard installed, for example:
 
     python scripts/audit_s1_deduplication.py '/archive/**/*.parquet' audit.duckdb
+    python scripts/audit_s1_deduplication.py --legacy-ref main audit.duckdb
 
 Stages A and B write a new database. Input Parquet files are read only.
 Inspect audit_run, input_files, metadata, product_metadata, inventory,
@@ -13,21 +14,33 @@ Optional columns may be absent from individual inputs. Conflicting physical
 types for the same catalog property stop the audit to avoid implicit coercion.
 Batch size is a target. Interacting rows stay together even above the target.
 If Stage B fails, the inventory and the error remain available for diagnosis.
+
+Stage E1 reads the saved inventory and executes the original GeoParquet
+filter from a trusted local Git revision. It uses snapshot file and row order
+within each batch. The legacy filter's date conversion uses the installed
+pandas version, and its order-dependent ties can differ with batch boundaries
+or from an original archive query. Set the batch target at least as large as
+the snapshot for a single call. Stage E1 preserves an existing legacy selection.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import ctypes
 import hashlib
 import inspect
 import glob
 import json
+import logging
+import os
 import platform
 import subprocess
 import sys
+import textwrap
 import time
 from collections import defaultdict
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -480,17 +493,217 @@ def run(pattern, output, batch_rows):
         print(db.execute('SELECT key, value FROM audit_run ORDER BY key').df().to_string(index=False))
 
 
+def load_legacy_parquet(ref, repo):
+    """Read and compile just the legacy static method from a trusted local revision."""
+    try:
+        commit = subprocess.check_output(
+            ['git', 'rev-parse', '--verify', '--end-of-options', f'{ref}^{{commit}}'],
+            cwd=repo, stderr=subprocess.PIPE, text=True,
+        ).strip()
+        source = subprocess.check_output(
+            ['git', 'cat-file', 'blob', f'{commit}:s1ard/search.py'], cwd=repo, stderr=subprocess.PIPE,
+        ).decode('utf-8')
+    except subprocess.CalledProcessError as exc:
+        error = exc.stderr.decode('utf-8', errors='replace') if isinstance(exc.stderr, bytes) else exc.stderr
+        raise ValueError(f'Cannot load legacy revision {ref!r}: {error.strip()}') from exc
+
+    tree = ast.parse(source, filename=f'{commit}:s1ard/search.py')
+    archive = next((node for node in tree.body if isinstance(node, ast.ClassDef)
+                    and node.name == 'STACParquetArchive'), None)
+    method = (
+        next((node for node in archive.body if isinstance(node, ast.FunctionDef)
+              and node.name == '_filter_duplicates'), None)
+        if archive is not None else None
+    )
+    if method is None or any(isinstance(node, ast.Name) and node.id == '_filter_s1_duplicates'
+                             for node in ast.walk(method)):
+        raise ValueError(f'{commit} does not define the original STACParquetArchive._filter_duplicates')
+
+    # Execute the original body without importing any other code from that revision.
+    # The staticmethod decorator is only needed when the function lives on a class.
+    definition = textwrap.dedent(''.join(source.splitlines(keepends=True)[method.lineno - 1:method.end_lineno]))
+    namespace = {'pd': pd, 'Path': Path, 'log': logging.Logger('audit.legacy_parquet', level=logging.CRITICAL + 1)}
+    exec(compile(definition, f'{commit}:s1ard/search.py', 'exec'), namespace)
+    return commit, hashlib.sha256(definition.encode('utf-8')).hexdigest(), namespace[method.name]
+
+
+def prepare_legacy_batches(db, target):
+    """Pack complete legacy sensor/datatake groups independently of product family."""
+    aliases = ' '.join(
+        f"WHEN '{raw}' THEN '{sensor}' WHEN '{sensor}' THEN '{sensor}'"
+        for raw, sensor in PLATFORMS.items()
+    )
+    # Missing group keys are excluded by legacy pandas groupby. Treat those
+    # rows individually so a sparse catalog cannot create one huge NA batch.
+    db.execute(f'''
+        CREATE TEMP TABLE legacy_group_rows AS
+        WITH sensor_keys AS (
+            SELECT row_id, file_id, file_row_number, frame_number, platform,
+                   CASE CAST(platform AS VARCHAR) {aliases} END AS mapped_sensor
+            FROM metadata
+        ), group_keys AS (
+            SELECT *,
+                   CASE WHEN mapped_sensor IS NULL THEN platform END AS unmapped_sensor,
+                   CASE WHEN platform IS NULL OR frame_number IS NULL THEN row_id END AS isolated_row
+            FROM sensor_keys
+        )
+        SELECT row_id, dense_rank() OVER (
+            ORDER BY mapped_sensor, unmapped_sensor, frame_number, isolated_row
+        ) AS group_id
+        FROM group_keys
+    ''')
+    groups = db.execute('''
+        SELECT group_id, count(*) FROM legacy_group_rows GROUP BY group_id ORDER BY group_id
+    ''').fetchall()
+    batch = batch_size = 0
+    assignments = []
+    for group_id, count in groups:
+        if batch_size and batch_size + count > target:
+            batch += 1
+            batch_size = 0
+        assignments.append((group_id, batch))
+        batch_size += count
+    group_batches = pd.DataFrame(assignments, columns=['group_id', 'batch'], dtype='int64')
+    db.register('legacy_group_batches', group_batches)
+    try:
+        # Sort the temporary scan table once rather than scanning the full
+        # snapshot for every batch. Restore snapshot order when reading each.
+        db.execute('''
+            CREATE TEMP TABLE legacy_input AS
+            SELECT b.batch, m.row_id, m.scene, m.platform AS sensor, m.frame_number AS "frameNumber",
+                   m.slice_number, m.total_slices, m.processing_date, m.file_id, m.file_row_number
+            FROM metadata m JOIN legacy_group_rows g USING (row_id)
+            JOIN legacy_group_batches b USING (group_id)
+            ORDER BY b.batch, m.file_id, m.file_row_number
+        ''')
+    finally:
+        db.unregister('legacy_group_batches')
+    return max((count for _, count in groups), default=0)
+
+
+def legacy_comparison(db, total):
+    """Count the four decisions when the current snapshot selection is complete."""
+    if not db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'selection'").fetchone()[0]:
+        return None, 'Current selection table is absent'
+    rows, identifiers, decisions = db.execute('''
+        SELECT count(*), count(DISTINCT row_id), count(retained) FROM selection
+    ''').fetchone()
+    if (rows, identifiers, decisions) != (total, total, total):
+        return None, 'Current selection has missing or duplicate decisions'
+    compared, *counts = db.execute('''
+        SELECT count(*),
+               count(*) FILTER (WHERE legacy.retained AND current.retained),
+               count(*) FILTER (WHERE legacy.retained AND NOT current.retained),
+               count(*) FILTER (WHERE NOT legacy.retained AND current.retained),
+               count(*) FILTER (WHERE NOT legacy.retained AND NOT current.retained)
+        FROM selection_legacy_parquet legacy JOIN selection current USING (row_id)
+    ''').fetchone()
+    if compared != total:
+        return None, 'Current selection does not cover the same row identifiers'
+    return dict(zip(('retained_by_both', 'legacy_only', 'current_only', 'removed_by_both'), counts)), None
+
+
+def run_legacy_parquet(database, ref, batch_rows, *, repo=None):
+    """Run Stage E1 on a stored inventory without changing the existing selection."""
+    if not database.is_file():
+        raise FileNotFoundError(f'Audit database does not exist: {database}')
+    if batch_rows < 1:
+        raise ValueError('Batch size must be positive')
+    started = time.perf_counter()
+    if repo is None:
+        repo = Path(__file__).resolve().parent.parent
+    commit, checksum, legacy_filter = load_legacy_parquet(ref, repo)
+    with duckdb.connect(str(database)) as db:
+        db.execute("SET TimeZone = 'UTC'")
+        db.execute('BEGIN TRANSACTION')
+        try:
+            # Refuse to overwrite an earlier comparison. On failure roll back
+            # this table, its rows, and its audit_run entries together.
+            db.execute('''
+                CREATE TABLE selection_legacy_parquet (
+                    row_id VARCHAR PRIMARY KEY, retained BOOLEAN NOT NULL
+                )
+            ''')
+            total = db.execute('SELECT count(*) FROM metadata').fetchone()[0]
+            largest_datatake = prepare_legacy_batches(db, batch_rows)
+            batches = db.execute('SELECT DISTINCT batch FROM legacy_input ORDER BY batch').fetchall()
+            largest_batch = 0
+            algorithm_seconds = 0.0
+            with open(os.devnull, 'w', encoding='utf-8') as quiet:
+                for (batch,) in batches:
+                    values = db.execute('''
+                        SELECT * EXCLUDE (batch, file_id, file_row_number)
+                        FROM legacy_input WHERE batch = ? ORDER BY file_id, file_row_number
+                    ''', [batch]).df().set_index('row_id')
+                    largest_batch = max(largest_batch, len(values))
+                    try:
+                        # Keep unknown platforms and use the original date conversion.
+                        values.replace(to_replace={'sensor': PLATFORMS}, inplace=True)
+                        values['processing_date'] = pd.to_datetime(values['processing_date'])
+                        before = time.perf_counter()
+                        with redirect_stdout(quiet):
+                            retained = legacy_filter(values)
+                        algorithm_seconds += time.perf_counter() - before
+                    except Exception as exc:
+                        raise RuntimeError(f'Legacy batch {batch} ({len(values):,} rows) failed: {exc}') from exc
+                    if not retained.index.is_unique or not retained.index.isin(values.index).all():
+                        raise RuntimeError(f'Legacy batch {batch} returned invalid row identifiers')
+                    selection = values.index.to_frame(index=False).assign(retained=values.index.isin(retained.index))
+                    db.register('legacy_batch_selection', selection)
+                    try:
+                        db.execute('INSERT INTO selection_legacy_parquet SELECT * FROM legacy_batch_selection')
+                    finally:
+                        db.unregister('legacy_batch_selection')
+
+            examined, kept = db.execute('''
+                SELECT count(*), count(*) FILTER (WHERE retained) FROM selection_legacy_parquet
+            ''').fetchone()
+            missing = db.execute('''
+                SELECT count(*) FROM metadata ANTI JOIN selection_legacy_parquet USING (row_id)
+            ''').fetchone()[0]
+            if examined != total or missing:
+                raise RuntimeError(f'Legacy selection has {examined} decisions for {total} rows, with {missing} missing')
+
+            comparison, comparison_reason = legacy_comparison(db, total)
+            summary = {
+                'ref': ref, 'commit': commit, 'algorithm_sha256': checksum,
+                'examined': examined, 'retained': kept, 'removed': examined - kept,
+                'batches': len(batches), 'target_batch_rows': batch_rows,
+                'largest_batch': largest_batch, 'largest_datatake': largest_datatake,
+                'algorithm_seconds': algorithm_seconds, 'runtime_seconds': time.perf_counter() - started,
+                'peak_rss_bytes': peak_rss_bytes(), 'comparison': comparison,
+                'comparison_unavailable': comparison_reason,
+                'pandas_version': pd.__version__, 'duckdb_version': duckdb.__version__,
+                'python': platform.python_version(),
+            }
+            record(db, **{f'legacy_parquet_{key}': value for key, value in summary.items()})
+            db.execute('COMMIT')
+        except BaseException:
+            db.execute('ROLLBACK')
+            raise
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('pattern', help='quoted local GeoParquet glob, including ** for recursion')
-    parser.add_argument('database', type=Path, help='new DuckDB database file')
+    parser.add_argument('pattern', nargs='?', help='quoted local GeoParquet glob, including ** for recursion')
+    parser.add_argument('database', type=Path, help='DuckDB database path (existing for Stage E1)')
+    parser.add_argument('--legacy-ref', help='trusted local Git revision for the Stage E1 comparison')
     parser.add_argument('--batch-rows', type=int, default=100_000,
                         help='target batch size; an interacting group is never split')
     args = parser.parse_args()
     if args.batch_rows < 1:
         parser.error('--batch-rows must be positive')
+    if args.legacy_ref is not None and args.pattern is not None:
+        parser.error('Stage E1 accepts an audit database only, without an archive pattern')
+    if args.legacy_ref is None and args.pattern is None:
+        parser.error('an archive pattern is required unless --legacy-ref is supplied')
     try:
-        run(args.pattern, args.database, args.batch_rows)
+        if args.legacy_ref is None:
+            run(args.pattern, args.database, args.batch_rows)
+        else:
+            summary = run_legacy_parquet(args.database, args.legacy_ref, args.batch_rows)
+            print(json.dumps(summary, indent=2))
     except (duckdb.Error, OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f'Audit failed: {exc}\n')
 
