@@ -172,7 +172,7 @@ See :meth:`s1ard.search.STACParquetArchive.select`.
 
 .. note::
 
-    The same metadata content as for STAC API search is expected.
+    Parquet columns use STAC property names. Optional deduplication metadata can be missing.
 
 .. code-block:: python
 
@@ -183,8 +183,7 @@ See :meth:`s1ard.search.STACParquetArchive.select`.
     with STACParquetArchive(files=parquet) as archive:
         selection = archive.select(sensor='S1A', acquisition_mode='IW',
                                    product='GRD', mindate='20180829T170656',
-                                   maxdate='20180829T170722', date_strict=True,
-                                   check_exist=False)
+                                   maxdate='20180829T170722', date_strict=True)
     print('\n'.join(selection))
 
 ASF
@@ -201,3 +200,112 @@ See :meth:`cesard.search.ASFArchive.select`.
                                    product='GRD', mindate='20180829T170656',
                                    maxdate='20180829T170722', date_strict=True)
     print('\n'.join(selection))
+
+
+.. _sentinel-1-scene-deduplication:
+
+Sentinel-1 scene deduplication
+------------------------------
+
+:meth:`s1ard.search.STACArchive.select` and :meth:`s1ard.search.STACParquetArchive.select`
+use a shared implementation to deduplicate Sentinel-1 scenes by default.
+Set ``filter_duplicates=False`` to keep all products matching the search filters.
+
+.. code-block:: python
+
+    from s1ard.search import STACParquetArchive
+
+    with STACParquetArchive(files='/path/to/*.parquet') as archive:
+        query = {'sensor': 'S1A', 'product': 'GRD', 'frameNumber': '03DDAA'}
+        filtered = archive.select(**query)
+        unfiltered = archive.select(**query, filter_duplicates=False)
+
+The archives classify slicing from ``s1:slice_number`` and ``s1:total_slices``.
+
+* **Regular** products have positive integer values with the slice number at
+  most the total. Regular duplicates compete within the same datatake, product
+  family, slice number and total slice count.
+* **Near-real-time (NRT)** products have two zero values. Regular slicing supersedes NRT slicing
+  in the same datatake and family regardless of processing date.
+* **Unsliced** products have two missing values.
+* **Unknown** products have any other combination, including partial or invalid
+  slicing metadata.
+
+A family consists of the platform, acquisition mode code or stripmap swath,
+and basic product type, such as GRD or SLC. Within each datatake and family, the
+configuration covering the most distinct slice number and total count pairs
+is preferred. Equal coverage favors the lexicographically smallest full
+16-character configuration prefix.
+
+Within the same configuration preference, known processing dates rank newest
+first, followed by missing dates. A non-null ``s1:processing_date`` takes
+precedence over ``created``. Equal dates are resolved by the lexicographically
+smallest scene path and then input position.
+
+After slicing-based deduplication, surviving NRT, unsliced and unknown products,
+and products with missing datatake identifiers or missing or unrecognized
+platforms, can match by exact acquisition identity. The fallback uses the full configuration, encoded start
+and stop times, absolute orbit number and datatake ID from the product name.
+A single matching regular slice takes precedence. If multiple retained regular
+groups match, all regular slices and the best fallback candidate survive.
+Products without recognizable names are kept.
+
+The Parquet archive additionally exposes ``slice_number``, ``total_slices`` and
+``processing_date``. The public ``processing_date`` represents the original
+``s1:processing_date``, so it can be missing even when ``created`` was used for
+ranking. Explicit return fields and query filters still require the corresponding
+catalog properties or Parquet columns.
+
+Known limitations
+^^^^^^^^^^^^^^^^^
+
+* NRT supersession checks for regular slicing in the same datatake and
+  family without evaluating temporal coverage. An archive-wide audit
+  confirmed that this can discard acquisition intervals for which no
+  regular products are available.
+
+* Regular slice identities are not necessarily unique within a
+  datatake and product family. Independent acquisition or processing
+  segments can share identical slice numbers and total slice counts.
+  The current implementation can incorrectly discard products in
+  these cases.
+
+* Configuration dominance uses the slices in the search result,
+  which may cover only part of the datatake. Different resolutions
+  within the same family can compete. This constitutes configuration
+  harmonization rather than deduplication in the strict sense.
+
+* Deduplication decisions depend on the products available in the
+  search result. Acquisition coverage preservation is therefore not
+  guaranteed for spatially or temporally restricted searches.
+
+* Exact fallback uses the second-resolution timestamps encoded in product
+  names. Shifted acquisition intervals cannot match. A match against a
+  regular slice uses only surviving regular candidates.
+
+* The catalog creation date is an approximation when the actual product
+  processing date is unavailable.
+
+* Backend equivalence applies to metadata that both can represent
+  equivalently. The archives have backend-specific return fields, result
+  ordering and binary geometry representations.
+
+Archive-wide validation
+^^^^^^^^^^^^^^^^^^^^^^^
+
+The shared deduplication implementation was evaluated against a
+GeoParquet snapshot containing approximately 3.79 million Sentinel-1
+GRD products from all four Sentinel-1 platforms.
+
+The audit compared the implementation against the operational legacy
+GeoParquet policy and independently evaluated temporal coverage and
+product configuration compatibility.
+
+The results demonstrate several improvements but also identify
+limitations requiring further development. Scientific equivalence
+in terms of spatial coverage and radiometric properties has not yet
+been established.
+
+See the `archive-wide deduplication audit
+<https://github.com/SAR-ARD/s1ard/blob/main/docs/development/s1_deduplication_audit.md>`_
+for detailed results, reproducible SQL queries and planned improvements.

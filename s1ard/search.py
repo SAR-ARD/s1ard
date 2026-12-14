@@ -4,15 +4,16 @@ import os
 import re
 import duckdb
 import pandas as pd
-from pathlib import Path
-from datetime import datetime
-from dateutil.parser import parse as dateparse
+from pathlib import Path, PureWindowsPath
+from datetime import date, datetime
+from dateutil.parser import isoparse, parse as dateparse
 from pystac_client import Client
 from pystac_client.stac_api_io import StacApiIO
 from spatialist.vector import Vector
 from shapely.geometry import shape
 from pyroSAR.drivers import ID, identify_many
 from pyroSAR.archive import SceneArchive
+from pyroSAR.patterns import safe as s1_safe_pattern
 from cesard.ancillary import date_to_utc, buffer_time
 from cesard.search import asf_select
 
@@ -24,6 +25,287 @@ import logging
 log = logging.getLogger('s1ard')
 
 
+def _classify_s1_slicing(
+        values: pd.DataFrame
+) -> pd.Series:
+    """
+    Classify the required `slice_number` and `total_slices` columns per row.
+
+    Integers and integral floats represent the same slicing numbers. Two
+    positive integers with slice number at most the total are `regular`.
+    Two zeros are `nrt`, two missing values are `unsliced`, and all other
+    combinations are `unknown`. Invalid values count as present. The result
+    preserves the input index, and classification does not modify the input.
+    """
+    def is_integer(value: Any) -> bool:
+        return pd.api.types.is_integer(value) or (
+            pd.api.types.is_float(value) and value.is_integer()
+        )
+
+    def classify(number: Any, total: Any, both_missing: bool) -> str:
+        if both_missing:
+            return 'unsliced'
+        if is_integer(number) and is_integer(total):
+            if 0 < int(number) <= int(total):
+                return 'regular'
+            if number == total == 0:
+                return 'nrt'
+        return 'unknown'
+
+    numbers = values['slice_number']
+    totals = values['total_slices']
+    both_missing = numbers.isna() & totals.isna()
+    return pd.Series(
+        (classify(number, total, missing)
+         for number, total, missing in zip(numbers, totals, both_missing)),
+        index=values.index, dtype=object,
+    )
+
+
+def _s1_product_identity(scene: Any) -> tuple[str | None, ...]:
+    """
+    Extract the family, configuration, start, stop, orbit and datatake.
+
+    Validate the basename using the SAFE naming pattern. The family uses
+    the platform, mode code (swath for stripmap), and basic product type.
+    The configuration is the full 16-character prefix. SAFE, ZIP and
+    extensionless names are accepted. Acquisition fields are returned as
+    encoded in the name. Missing or unrecognized names have no identity.
+    """
+    try:
+        # Scene paths in a catalog can use either path separator.
+        basename = PureWindowsPath(scene).name
+    except TypeError:
+        return (None,) * 6
+
+    product_id = re.sub(r'\.(?:safe|zip)$', '', basename, flags=re.IGNORECASE)
+    match = re.fullmatch(s1_safe_pattern, f'{product_id}.SAFE')
+    if match is None:
+        return (None,) * 6
+
+    platform, mode, product = match.group('sensor', 'beam', 'product')
+    acquisition = match.group('start', 'stop', 'orbitNumber', 'dataTakeID')
+    return f'{platform}_{mode}_{product}', product_id[:16], *acquisition
+
+
+def _filter_s1_duplicates(
+        values: pd.DataFrame
+) -> pd.DataFrame:
+    """
+    Filter duplicate Sentinel-1 products without modifying the input.
+
+    The required columns are `scene`, `sensor`, `frameNumber`, `slice_number`,
+    `total_slices`, and `processing_date`. An internal copy uses a positional
+    index, integer slicing keys, and UTC-aware processing dates. Timestamps
+    and ISO-formatted date strings without an offset are interpreted as UTC.
+    Missing dates become NaT, and malformed dates raise an error.
+
+    A product family consists of the platform, acquisition mode code, and
+    basic product type (for example GRD or SLC) from the scene basename. The
+    product configuration is the complete 16-character product prefix.
+
+    Regular slices have positive integer slicing values with slice number
+    at most the total. Each regular slice group within a family keeps one
+    candidate. For each datatake and family, dominance is based on coverage
+    of distinct (slice number, total slices) pairs present in the search
+    result, which may represent only part of the datatake. The lexicographically
+    smallest configuration wins equal coverage as a deterministic, arbitrary
+    tie-breaker.
+
+    Candidates matching the dominant configuration rank first. Within either
+    preference, known dates rank before missing dates, and newer dates rank
+    before older dates. Ties use the lexicographically smallest scene path,
+    then the earliest input position.
+
+    NRT slices have two zeros and are superseded by regular slices of the
+    same datatake and family regardless of processing date. Unsliced products
+    have two missing slicing values. Unknown products have any other combination.
+
+    After slicing-based deduplication, surviving NRT, unsliced and unknown
+    products and products missing sensor or datatake metadata can be deduplicated
+    by exact acquisition identity. The fallback keys are the full configuration,
+    second-resolution start and stop times, absolute orbit number, and datatake
+    identifier encoded in the product name. These fields are used internally.
+    Fallback requires valid acquisition timestamps with start at or before stop.
+
+    Fallback ranks known processing dates before missing dates, newest first,
+    then the lexicographically smallest scene path and earliest input position.
+    A single retained regular slice supersedes all fallback rows of the same
+    identity. With no regular match or multiple regular groups, the best
+    fallback row survives. The fallback preserves every retained regular slice.
+
+    Missing or unrecognized scene names are retained. Fallback uses exact
+    acquisition identities from surviving rows, so shifted acquisitions and
+    acquisition times of discarded regular slices cannot match.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Selected original rows in input order, with their index labels,
+        column order, dtypes, and any additional columns preserved.
+    """
+    identity_keys = ["sensor", "frameNumber"]
+    datatake_keys = identity_keys + ["_product_family"]
+    slicing_keys = ["slice_number", "total_slices"]
+    dup_keys = datatake_keys + slicing_keys
+    required = ["scene", *identity_keys, *slicing_keys, "processing_date"]
+    missing = [column for column in required if column not in values.columns]
+    if missing:
+        raise ValueError(f"Missing required Sentinel-1 columns: {', '.join(missing)}")
+
+    work = values.loc[:, required].copy()
+    work.index = pd.RangeIndex(len(work))
+
+    def parse_date(value: Any) -> pd.Timestamp:
+        if isinstance(value, str):
+            # Validate the ISO format and let pandas preserve timestamp precision.
+            isoparse(value)
+        elif not isinstance(value, date) and not pd.api.types.is_datetime64_dtype(type(value)):
+            raise ValueError(f"expected a timestamp or ISO-formatted string, got {value!r}")
+        return pd.to_datetime(value, utc=True)
+
+    dates = work["processing_date"]
+    try:
+        if not pd.api.types.is_datetime64_any_dtype(dates.dtype):
+            dates = dates.map(parse_date, na_action="ignore")
+        work["processing_date"] = pd.to_datetime(dates, utc=True)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid processing_date: {exc}") from exc
+
+    slicing = _classify_s1_slicing(work)
+    valid = slicing.isin(["regular", "nrt"])
+    for column in slicing_keys:
+        work[column] = pd.Series(
+            (int(value) if is_valid else value for value, is_valid in zip(work[column], valid)),
+            index=work.index, dtype=object,
+        )
+
+    acquisition_keys = [
+        "_product_configuration", "_acquisition_start", "_acquisition_stop",
+        "_absolute_orbit", "_product_datatake",
+    ]
+    product_columns = ["_product_family", *acquisition_keys]
+    work[product_columns] = pd.DataFrame(
+        [_s1_product_identity(scene) for scene in work["scene"]],
+        index=work.index, columns=product_columns,
+    )
+    identified = work[datatake_keys].notna().all(axis=1)
+    sliced = slicing.eq("regular") & identified
+    nrt_sliced = slicing.eq("nrt") & identified
+
+    # Proper slicing supersedes NRT slicing within the same datatake and
+    # product family, regardless of processing date.
+    # The result is a boolean Series aligned to the full DataFrame index.
+    has_proper_slices = (
+        work.loc[identified, datatake_keys].assign(_sliced=sliced)
+        .groupby(datatake_keys)["_sliced"]
+        .transform("any")
+        .reindex(work.index, fill_value=False)
+    )
+
+    drop_nrt = nrt_sliced & has_proper_slices
+
+    # Count distinct slices per configuration within each datatake and family.
+    candidates = work.loc[sliced].copy()
+    configuration_key = ["_product_configuration"]
+    coverage = (
+        candidates.drop_duplicates(dup_keys + configuration_key)
+        .groupby(datatake_keys + configuration_key, observed=True, as_index=False)
+        .size()
+    )
+    dominant = (
+        coverage.sort_values(["size", "_product_configuration"], ascending=[False, True])
+        .drop_duplicates(datatake_keys)
+        .set_index(datatake_keys)["_product_configuration"]
+        .rename("_dominant_configuration")
+    )
+    candidates = candidates.join(dominant, on=datatake_keys)
+    candidates["_matches_dominant"] = candidates["_product_configuration"].eq(
+        candidates["_dominant_configuration"]
+    )
+    candidates["_scene_path"] = candidates["scene"].astype(str)
+    candidates["_position"] = candidates.index
+
+    # Include total_slices in the key because slice numbering can reset within a datatake.
+    best_idx = (
+        candidates.sort_values(
+            ["_matches_dominant", "processing_date", "_scene_path", "_position"],
+            ascending=[False, False, True, True],
+            na_position="last",
+        )
+        .groupby(dup_keys)
+        .head(1)
+        .index
+    )
+    drop_sliced = sliced & ~work.index.isin(best_idx)
+
+    # Datatakes affected by obsolete NRT products
+    nrt_affected = (
+        work.loc[drop_nrt, identity_keys]
+        .drop_duplicates()
+    )
+    nrt_affected = [f"{r.sensor}_{r.frameNumber}"
+                    for r in nrt_affected.itertuples(index=False)]
+    if len(nrt_affected) > 0:
+        log.debug('datatakes affected by NRT slicing: %s', nrt_affected)
+
+    # Datatakes affected by slice deduplication
+    sliced_affected = (
+        work.loc[drop_sliced, identity_keys]
+        .drop_duplicates()
+    )
+    sliced_affected = [f"{r.sensor}_{r.frameNumber}"
+                       for r in sliced_affected.itertuples(index=False)]
+    if len(sliced_affected) > 0:
+        log.debug('regularly sliced datatakes affected by duplication: %s', sliced_affected)
+
+    to_drop = drop_nrt | drop_sliced
+
+    # Only surviving rows with recognized names can match by acquisition.
+    surviving = ~to_drop & work["_product_configuration"].notna()
+    if (surviving & ~sliced).any():
+        acquisitions = work.loc[surviving]
+        start = pd.to_datetime(
+            acquisitions["_acquisition_start"], format="%Y%m%dT%H%M%S", errors="coerce",
+        )
+        stop = pd.to_datetime(
+            acquisitions["_acquisition_stop"], format="%Y%m%dT%H%M%S", errors="coerce",
+        )
+        acquisitions = acquisitions.loc[start.notna() & stop.ge(start)]
+
+        # Each retained regular row represents one distinct regular slice group.
+        regular_count = (
+            acquisitions.assign(_regular=sliced)
+            .groupby(acquisition_keys)["_regular"]
+            .transform("sum")
+        )
+        fallback = acquisitions.loc[~sliced]
+        # Exactly one regular match replaces all fallback rows. Multiple
+        # matches are ambiguous, so keep the best fallback row in that case.
+        ranked = fallback.loc[regular_count.ne(1)].copy()
+        ranked["_scene_path"] = ranked["scene"].astype(str)
+        ranked["_position"] = ranked.index
+        best_fallback = (
+            ranked.sort_values(
+                ["processing_date", "_scene_path", "_position"],
+                ascending=[False, True, True],
+                na_position="last",
+            )
+            .drop_duplicates(acquisition_keys)
+            .index
+        )
+        drop_fallback = fallback.index.difference(best_fallback)
+        if len(drop_fallback):
+            log.debug("removed %s duplicate(s) by acquisition-time fallback", len(drop_fallback))
+            to_drop |= work.index.isin(drop_fallback)
+
+    # Apply the positional mask to the original rows and their full schema.
+    log.debug("removed %s duplicate(s)", to_drop.sum())
+    if to_drop.any():
+        return values.iloc[work.index[~to_drop]]
+    return values.iloc[:]
+
+
 class STACArchive(SceneArchive):
     """
     Search for scenes in a SpatioTemporal Asset Catalog.
@@ -32,38 +314,71 @@ class STACArchive(SceneArchive):
     Parameters
     ----------
     url:
-        the catalog URL
+        the catalog URL. Mutually exclusive with `catalog`.
     collections:
         the catalog collection(s) to be searched
     timeout:
-        the allowed timeout in seconds
+        the allowed timeout in seconds.
+        Only applicable when opening a catalog from a URL.
     max_retries:
         the number of times to retry requests.
         Set to `None` to disable retries.
+        Only applicable when opening a catalog from a URL.
+    catalog:
+        an existing STAC API client. This allows the use of
+        preconfigured clients, e.g. with custom authentication,
+        request modifiers or HTTP settings.
+        The client is used without modifying its configuration.
+        Mutually exclusive with `url`.
     
     See Also
     --------
+    pystac_client.Client
     pystac_client.Client.open
     pystac_client.stac_api_io.StacApiIO
     """
     
     def __init__(
-            self,
-            url: str,
-            collections: str | list[str],
-            timeout: int = 60,
-            max_retries: int | None = 20
+        self,
+        url: str | None = None,
+        collections: str | list[str] | None = None,
+        timeout: int = 60,
+        max_retries: int | None = 20,
+        *,
+        catalog: Client | None = None
     ) -> None:
-        self.url = url
-        self.timeout = timeout
-        self.max_tries = max_retries
-        self._open_catalog()
+        if (url is None) == (catalog is None):
+            raise ValueError(
+                "Exactly one of 'url' and 'catalog' must be provided."
+            )
+
         if isinstance(collections, str):
             self.collections = [collections]
         elif isinstance(collections, list):
             self.collections = collections
         else:
-            raise TypeError("'collections' must be of type str or list")
+            raise TypeError(
+                "'collections' must be of type str or list"
+            )
+
+        if catalog is not None and not isinstance(catalog, Client):
+            raise TypeError(
+                "'catalog' must be of type pystac_client.Client"
+            )
+
+        self.timeout = timeout
+        self.max_tries = max_retries
+
+        if catalog is not None:
+            self.catalog = catalog
+            self.url = catalog.get_self_href()
+        else:
+            self.url = url
+            self.catalog = self._open_catalog(
+                url=url,
+                timeout=timeout,
+                max_retries=max_retries
+            )
     
     def __enter__(self) -> STACArchive:
         return self
@@ -77,39 +392,19 @@ class STACArchive(SceneArchive):
         self.close()
     
     @staticmethod
-    def _filter_duplicates(
-            values: list[Any]
-    ) -> list[Any]:
-        tmp = sorted(values, key=lambda x: os.path.basename(x[-2]))
-        pattern = '([0-9A-Z_]{16})_([0-9T]{15})_([0-9T]{15})'
-        keep = []
-        i = 0
-        while i < len(tmp):
-            group = [tmp[i]]
-            base = os.path.basename(tmp[i][-2])
-            match1 = re.search(pattern, base).groups()
-            j = i + 1
-            while j < len(tmp):
-                base = os.path.basename(tmp[j][-2])
-                match2 = re.search(pattern, base).groups()
-                if match1 == match2:
-                    group.append(tmp[j])
-                    j += 1
-                else:
-                    break
-            if len(group) > 1:
-                tproc = [x[-1] for x in group]
-                keep.append(group[tproc.index(max(tproc))])
-            else:
-                keep.append(group[0])
-            i = j
-        return keep
-    
-    def _open_catalog(self) -> None:
-        stac_api_io = StacApiIO(max_retries=self.max_tries)
-        self.catalog = Client.open(url=self.url,
-                                   stac_io=stac_api_io,
-                                   timeout=self.timeout)
+    def _open_catalog(
+        url: str,
+        timeout: int,
+        max_retries: int | None
+    ) -> Client:
+        stac_api_io = StacApiIO(
+            max_retries=max_retries
+        )
+        return Client.open(
+            url=url,
+            stac_io=stac_api_io,
+            timeout=timeout
+        )
     
     def close(self) -> None:
         del self.catalog
@@ -126,10 +421,16 @@ class STACArchive(SceneArchive):
             return_value: str | list[str] = "scene",
             frameNumber: int | str | list[int | str] | None = None,
             check_exist: bool = True,
+            filter_duplicates: bool = True,
     ) -> list[str | bytes] | list[tuple[str | bytes]]:
         """
-        Select scenes from the catalog. Duplicates (same acquisition time) are filtered
-        by returning only the last processed product. Used STAC property keys:
+        Select scenes from the catalog. By default, ``_filter_s1_duplicates()``
+        deduplicates Sentinel-1 products using slice metadata with exact
+        acquisition-time fallback. The optional `s1:processing_date` property takes
+        precedence over `created` when non-null. If both are missing or null,
+        the processing date is treated as missing.
+
+        Used STAC property keys:
 
         - platform
         - start_datetime
@@ -138,6 +439,9 @@ class STACArchive(SceneArchive):
         - sar:instrument_mode
         - sar:product_type
         - s1:datatake (custom)
+        - s1:slice_number (optional)
+        - s1:total_slices (optional)
+        - s1:processing_date (optional)
 
         Parameters
         ----------
@@ -176,6 +480,9 @@ class STACArchive(SceneArchive):
             Requires custom STAC key `s1:datatake`.
         check_exist
             check whether found files exist locally?
+        filter_duplicates
+            filter out reprocessed Sentinel-1 scenes and superseded NRT slices.
+            Set to False to return all matching scenes.
         
         Returns
         -------
@@ -189,6 +496,7 @@ class STACArchive(SceneArchive):
         pars = locals()
         del pars['date_strict']
         del pars['check_exist']
+        del pars['filter_duplicates']
         del pars['return_value']
         del pars['self']
         
@@ -269,7 +577,8 @@ class STACArchive(SceneArchive):
                                      filter=flt, max_items=None,
                                      **args)
         result = list(result.items())
-        out = []
+        rows = []
+        metadata_rows = []
         for item in result:
             assets = item.assets
             ref = assets[list(assets.keys())[0]]
@@ -302,20 +611,35 @@ class STACArchive(SceneArchive):
                 else:
                     raise ValueError(f"Invalid return value: {key}")
             
-            values.append(scene)
-            created = dateparse(item.properties['created'])
-            values.append(created)
-            
-            out.append(values)
-        
-        out = self._filter_duplicates(out)
-        
-        def reduce(i):
-            o = i[:-2]
-            return o[0] if len(o) == 1 else tuple(o)
-        
-        out = [reduce(x) for x in out]
-        return out
+            rows.append((scene, values[0] if len(values) == 1 else tuple(values)))
+            if filter_duplicates:
+                props = item.properties
+                platform = props.get("platform")
+                sensor_code = lookup_platform_reverse.get(platform) if isinstance(platform, str) else None
+                processing_date = props.get("s1:processing_date")
+                if processing_date is None:
+                    processing_date = props.get("created")
+                metadata_rows.append((
+                    scene, sensor_code, props.get("s1:datatake"),
+                    props.get("s1:slice_number"), props.get("s1:total_slices"), processing_date,
+                ))
+
+        if filter_duplicates:
+            metadata = pd.DataFrame(
+                metadata_rows,
+                columns=[
+                    "scene", "sensor", "frameNumber", "slice_number", "total_slices", "processing_date",
+                ],
+                dtype=object,
+            )
+            metadata = _filter_s1_duplicates(metadata)
+            positions = metadata.index
+        else:
+            positions = range(len(rows))
+
+        # Sort by basename, preserving catalog order for identical basenames.
+        order = sorted(positions, key=lambda position: (os.path.basename(rows[position][0]), position))
+        return [rows[position][1] for position in order]
 
 
 class STACParquetArchive(SceneArchive):
@@ -352,194 +676,6 @@ class STACParquetArchive(SceneArchive):
                       f'scene(s) crossing the antimeridian')
         return out
     
-    @staticmethod
-    def _filter_duplicates(values: pd.DataFrame) -> pd.DataFrame:
-        """
-        Filter duplicate entries from the search result based on slicing semantics,
-        product type and processing history.
-
-        The filtering logic distinguishes between three different slicing regimes
-        for applying deduplication:
-
-        1. Unsliced datatakes
-           - `slice_number` is missing / NA
-           - These datatakes are treated as single, indivisible units.
-           - No deduplication is currently applied (future logic may use
-             acquisition-time overlap instead).
-           - example: S1C_003EAB 2025-04-19
-
-        2. NRT slicing (near–real-time slicing)
-           - `slice_number == 0` and `total_slices == 0`
-           - NRT products are kept unless the same datatake is later processed
-             with proper slicing, in which case obsolete NRT products are removed.
-
-        3. Regular slicing
-           - `slice_number` is defined and not part of the NRT case
-           - True slicing where each slice is a distinct logical product.
-           - If multiple products exist for the same slice, the one having
-             the dominant product type and processed last is kept.
-
-        Parameters
-        ----------
-        values:
-            Search result table containing at least the following columns:
-            - sensor
-            - frameNumber
-            - slice_number
-            - total_slices
-            - processing_date
-
-        Returns
-        -------
-            Filtered DataFrame with obsolete duplicate rows removed.
-        """
-        dt_dtype = values["processing_date"].dtype
-        
-        #######################################################################
-        # add the product type as separate column, e.g. 'S1A_IW_GRDH_1SDV'
-        # it can happen that multiple product types are present in a datatake:
-        # e.g. S1A_IW_GRDH_1SDV and S1A_IW_GRDH_1SVH in S1A_03250 (2014-10-12)
-        def product_type(scene: pd.Series) -> pd.Series:
-            return scene.map(lambda s: Path(s).name[:16])
-        
-        values["_product_type"] = product_type(values["scene"])
-        #######################################################################
-        # Classify each row into one of the slicing regimes.
-        nrt_sliced = (values["slice_number"] == 0) & (values["total_slices"] == 0)
-        unsliced = values["slice_number"].isna()  # Example: S1C 03EAB (2025-04-19)
-        sliced = ~(nrt_sliced | unsliced)
-        #######################################################################
-        # Define grouping keys:
-        # - datatake_keys: Identify a datatake independent of slicing
-        # - dup_keys: Identify a specific slice of a datatake
-        datatake_keys = ["sensor", "frameNumber"]
-        dup_keys = ["sensor", "frameNumber", "slice_number", "total_slices"]
-        
-        # total_slices is included as deduplication key because some datatakes
-        # are split and slice_number and total_slices reset at the split.
-        # Example: S1C 05429 (2025-05-28)
-        #######################################################################
-        # determine the dominant product type
-        values["_dominant_product_type"] = (
-            values.loc[sliced]
-            .groupby(datatake_keys)["_product_type"]
-            .transform(lambda s: s.value_counts().idxmax())
-        )
-        
-        # is the product type compatible with the dominant one?
-        type_compatible = (
-                values["_product_type"] == values["_dominant_product_type"]
-        )
-        #######################################################################
-        # Determine whether a datatake ever has proper slicing.
-        # This is used to decide whether NRT products should be considered
-        # obsolete (i.e. superseded by later properly sliced processing).
-        # The result is a boolean Series aligned to the full DataFrame index.
-        has_proper_slices = (
-            values.assign(_sliced=sliced)
-            .groupby(datatake_keys)["_sliced"]
-            .transform("any")
-            .reindex(values.index)
-        )
-        #######################################################################
-        # For datatakes with proper slicing, compute the most recent
-        # processing date of any sliced product belonging to that datatake.
-        # This is later used to decide whether an NRT product is obsolete
-        # relative to a newer sliced processing.
-        # Preallocating the Series with the correct datetime dtype avoids
-        # timezone-related assignment issues.
-        latest_sliced_per_dt = pd.Series(pd.NaT, index=values.index, dtype=dt_dtype)
-        latest_sliced_per_dt.loc[sliced] = (
-            values.loc[sliced]
-            .groupby(datatake_keys)["processing_date"]
-            .transform("max")
-        )
-        #######################################################################
-        # Identify NRT products to drop.
-        # An NRT product is dropped if:
-        #   - it is an NRT slice
-        #   - the same datatake also has proper slicing
-        #
-        # Note: it can be that the NRT slicing was processed last. In this case the
-        # products with the regular slicing are kept. Example: S1A_031E00.
-        drop_nrt = nrt_sliced & has_proper_slices
-        #######################################################################
-        # Prepare helper Series for deduplicating properly sliced data.
-        # - `latest`: Holds the most recent processing date per slice
-        # - `has_duplicate`: Flags slice groups that appear more than once
-        # Both Series are preallocated to the full index to guarantee
-        # alignment-safe boolean logic.
-        latest = pd.Series(pd.NaT, index=values.index, dtype=dt_dtype)
-        has_duplicate = pd.Series(False, index=values.index)
-        
-        #######################################################################
-        # For properly sliced data, compute the most recent processing
-        # date per (sensor, frameNumber, slice_number).
-        latest.loc[sliced] = (
-            values.loc[sliced]
-            .groupby(dup_keys)["processing_date"]
-            .transform("max")
-        )
-        #######################################################################
-        # Identify slice groups that actually contain duplicates.
-        # Only slices that appear more than once are candidates for
-        # deduplication; unique slices are always kept.
-        has_duplicate.loc[sliced] = (
-            values.loc[sliced]
-            .groupby(dup_keys)["processing_date"]
-            .transform("size")
-            .gt(1)
-        )
-        #######################################################################
-        # Drop sliced products where:
-        #   - the product is properly sliced
-        #   - the slice has duplicates
-        #   - the processing is NOT the most recent one for that slice
-        #   - the product type is not the dominant one
-        best_idx = (
-            values.loc[sliced & type_compatible]
-            .sort_values("processing_date")
-            .groupby(dup_keys)
-            .tail(1)
-            .index
-        )
-        
-        drop_sliced = (
-                sliced &
-                has_duplicate &
-                ~values.index.isin(best_idx)
-        )
-        #######################################################################
-        # Summary logging
-        
-        # Datatakes affected by obsolete NRT products
-        nrt_affected = (
-            values.loc[drop_nrt, datatake_keys]
-            .drop_duplicates()
-        )
-        nrt_affected = [f"{r.sensor}_{r.frameNumber}"
-                        for r in nrt_affected.itertuples(index=False)]
-        if len(nrt_affected) > 0:
-            log.debug(f'datatakes affected by NRT slicing: {nrt_affected}')
-        
-        # Datatakes affected by slice deduplication
-        sliced_affected = (
-            values.loc[drop_sliced, datatake_keys]
-            .drop_duplicates()
-        )
-        sliced_affected = [f"{r.sensor}_{r.frameNumber}"
-                           for r in sliced_affected.itertuples(index=False)]
-        if len(sliced_affected) > 0:
-            print('regularly sliced datatakes affected by duplication:', sliced_affected)
-        #######################################################################
-        # Combine both deletion rules (obsolete NRT + slice duplicates)
-        # and remove all marked rows in one bulk operation.
-        to_drop = values.index[drop_nrt | drop_sliced]
-        out = values.drop(index=to_drop)
-        
-        log.debug(f"removed {len(to_drop)} duplicate(s)")
-        return out
-    
     def close(self) -> None:
         pass
     
@@ -558,7 +694,15 @@ class STACParquetArchive(SceneArchive):
             filter_duplicates: bool = True
     ) -> list[str | bytes] | list[tuple[str | bytes]]:
         """
-        Select scenes from a STAC catalog's geoparquet dump. Used STAC property keys:
+        Select scenes from a STAC catalog's geoparquet dump.
+
+        ``_filter_s1_duplicates()`` applies slice-based deduplication and exact
+        acquisition-time fallback. Missing optional deduplication columns are
+        treated as null internally. The effective processing date uses non-null
+        `s1:processing_date`, then `created`, then a missing value. The public
+        `processing_date` return value always represents `s1:processing_date`.
+
+        Used STAC property keys:
 
         - platform
         - start_datetime
@@ -568,7 +712,8 @@ class STACParquetArchive(SceneArchive):
         - s1:datatake (custom)
         - s1:slice_number (custom)
         - s1:total_slices (custom)
-        - s1:processing_date (custom)
+        - s1:processing_date (optional for deduplication)
+        - created (optional processing-date fallback)
 
         Parameters
         ----------
@@ -604,20 +749,20 @@ class STACParquetArchive(SceneArchive):
             - sensor: the satellite platform, e.g., S1A or S1B
             - slice_number: the slice number (position) in the datatake
             - total_slices: the number of slices (products) in the datatake
-            - processing_date: the processing datetime in UTC formatted as YYYYmmddTHHMMSS
+            - processing_date: the original s1:processing_date as a pandas datetime value
         frameNumber:
             the data take ID in decimal (int) or hexadecimal (str) representation.
             Requires custom STAC key `s1:datatake`.
         filter_antimeridian:
             remove scenes crossing the antimeridian
         filter_duplicates:
-            Sentinel-1 scenes are often reprocessed. With this, duplicates can be filtered out.
+            filter out reprocessed Sentinel-1 scenes and superseded NRT slices.
+            Set to False to return all matching scenes.
 
         Returns
         -------
-            the selected return value(s). Depending on whether a single or multiple
-            values have been defined for `return_value`, the returned list will
-            contain strings or tuples.
+            A list of scalar values for one requested field, or a list of tuples
+            containing the values in the requested field order for multiple fields.
         
         See Also
         --------
@@ -630,9 +775,6 @@ class STACParquetArchive(SceneArchive):
         del pars['return_value']
         del pars['filter_antimeridian']
         del pars['filter_duplicates']
-        
-        duckdb.install_extension('spatial')
-        duckdb.load_extension('spatial')
         
         lookup = {
             'product': 'sar:product_type',
@@ -665,12 +807,6 @@ class STACParquetArchive(SceneArchive):
             if return_value not in return_value_mapping:
                 raise ValueError(f"unsupported return value '{return_value}'.\n"
                                  f"supported options: {list(return_value_mapping.keys())}")
-        
-        return_values_search = return_values.copy()
-        for key in ['geometry_wkt', 'processing_date', 'slice_number',
-                    'total_slices', 'sensor', 'frameNumber', 'scene']:
-            if key not in return_values:
-                return_values_search.append(key)
         
         terms = []
         for key in pars.keys():
@@ -715,27 +851,57 @@ class STACParquetArchive(SceneArchive):
                 else:
                     subterm = f'"{lookup[key]}" IN {tuple(val_format)}'
                 terms.append(subterm)
-        sql_where = ' AND '.join(terms)
-        sql_return_value = ", ".join([f'{return_value_mapping[x]} as {x}'
-                                      for x in return_values_search])
-        sql_query = f"""
-        SELECT {sql_return_value}
-        FROM '{self.files}' WHERE {sql_where}
-        """
-        result = duckdb.query(sql_query).df()
+        source = f"'{self.files}'"
+        projections = {key: return_value_mapping[key] for key in return_values}
+        if filter_antimeridian:
+            projections["geometry_wkt"] = return_value_mapping["geometry_wkt"]
+
+        if filter_duplicates:
+            # DESCRIBE binds the Parquet schema without scanning the rows.
+            columns = {row[0].lower() for row in duckdb.query(f"DESCRIBE SELECT * FROM {source}").fetchall()}
+            optional_types = {
+                "sensor": "VARCHAR", "frameNumber": "VARCHAR",
+                "slice_number": "BIGINT", "total_slices": "BIGINT",
+                "processing_date": "TIMESTAMP",
+            }
+            metadata_columns = ["scene", *optional_types]
+            projections["scene"] = return_value_mapping["scene"]
+            for key, sql_type in optional_types.items():
+                if key not in projections:
+                    projections[key] = (
+                        return_value_mapping[key] if lookup[key].lower() in columns else f"NULL::{sql_type}"
+                    )
+            projections["_created"] = '"created"' if "created" in columns else "NULL::TIMESTAMP"
+
+        if vectorobject is not None or any(key in projections for key in ("geometry_wkt", "geometry_wkb")):
+            try:
+                duckdb.load_extension("spatial")
+            except duckdb.IOException:
+                duckdb.install_extension("spatial")
+                duckdb.load_extension("spatial")
+
+        sql_where = ' WHERE ' + ' AND '.join(terms) if terms else ''
+        sql_return_value = ', '.join(f'{expression} as {key}' for key, expression in projections.items()) or '1'
+        result = duckdb.query(f"SELECT {sql_return_value} FROM {source}{sql_where}").df()
         lookup_platform_rev = {value: key for key, value in lookup_platform.items()}
-        result.replace(to_replace={'sensor': lookup_platform_rev},
-                       inplace=True)
-        
-        # Ensure `processing_date` is a proper datetime dtype.
-        result["processing_date"] = pd.to_datetime(result["processing_date"])
-        
+
         if filter_antimeridian:
             result = self._filter_antimeridian(result)
-        
+
         if filter_duplicates:
-            result = self._filter_duplicates(result)
-        
+            metadata = result[metadata_columns].copy()
+            metadata["sensor"] = metadata["sensor"].map(lookup_platform_rev)
+            processing_dates = metadata["processing_date"].astype(object)
+            metadata["processing_date"] = processing_dates.where(
+                processing_dates.notna(), result["_created"].astype(object),
+            )
+            result = result.loc[_filter_s1_duplicates(metadata).index]
+
+        if "sensor" in return_values:
+            result = result.assign(sensor=result["sensor"].replace(lookup_platform_rev))
+        if "processing_date" in return_values:
+            result = result.assign(processing_date=pd.to_datetime(result["processing_date"]))
+
         # reduce the return values to those defined by the user
         result = result[return_values]
         
