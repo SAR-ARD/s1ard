@@ -4,7 +4,7 @@ import os
 import re
 import duckdb
 import pandas as pd
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from datetime import date, datetime
 from dateutil.parser import isoparse, parse as dateparse
 from pystac_client import Client
@@ -13,6 +13,7 @@ from spatialist.vector import Vector
 from shapely.geometry import shape
 from pyroSAR.drivers import ID, identify_many
 from pyroSAR.archive import SceneArchive
+from pyroSAR.patterns import safe as s1_safe_pattern
 from cesard.ancillary import date_to_utc, buffer_time
 from cesard.search import asf_select
 
@@ -61,6 +62,29 @@ def _classify_s1_slicing(
     )
 
 
+def _s1_product_identity(scene: Any) -> tuple[str | None, str | None]:
+    """
+    Return the family and 16-character configuration of a Sentinel-1 scene.
+
+    Validate the basename using the SAFE naming pattern. The family uses
+    the platform, mode code (swath for stripmap), and basic product type.
+    Missing or unrecognized names have neither a family nor a configuration.
+    """
+    try:
+        # Scene paths in a catalog can use either path separator.
+        basename = PureWindowsPath(scene).name
+    except TypeError:
+        return None, None
+
+    product_id = re.sub(r'\.(?:safe|zip)$', '', basename, flags=re.IGNORECASE)
+    match = re.fullmatch(s1_safe_pattern, f'{product_id}.SAFE')
+    if match is None:
+        return None, None
+
+    platform, mode, product = match.group('sensor', 'beam', 'product')
+    return f'{platform}_{mode}_{product}', product_id[:16]
+
+
 def _filter_s1_duplicates(
         values: pd.DataFrame
 ) -> pd.DataFrame:
@@ -73,19 +97,30 @@ def _filter_s1_duplicates(
     and ISO-formatted date strings without an offset are interpreted as UTC.
     Missing dates become NaT, and malformed dates raise an error.
 
+    A product family consists of the platform, acquisition mode code, and
+    basic product type (for example GRD or SLC) from the scene basename. The
+    product configuration is the complete 16-character product prefix.
+
     Regular slices have positive integer slicing values with slice number
-    at most the total. Each regular slice group keeps one candidate. Candidates
-    matching the datatake's dominant product configuration rank first. Within
-    either preference, known processing dates rank before missing dates, and
-    newer dates rank before older dates. Ties use the lexicographically
-    smallest scene path, then the earliest input position.
+    at most the total. Each regular slice group within a family keeps one
+    candidate. For each datatake and family, dominance is based on coverage
+    of distinct (slice number, total slices) pairs present in the search
+    result, which may represent only part of the datatake. The lexicographically
+    smallest configuration wins equal coverage as a deterministic, arbitrary
+    tie-breaker.
 
-    NRT slices have two zeros and are superseded by regular slices from the
-    same datatake regardless of processing date. Unsliced products have two
-    missing slicing values. Unknown products have any other combination.
+    Candidates matching the dominant configuration rank first. Within either
+    preference, known dates rank before missing dates, and newer dates rank
+    before older dates. Ties use the lexicographically smallest scene path,
+    then the earliest input position.
 
-    Unsliced and unknown products, and products missing either sensor or
-    datatake identifier, are retained without datatake-based deduplication.
+    NRT slices have two zeros and are superseded by regular slices of the
+    same datatake and family regardless of processing date. Unsliced products
+    have two missing slicing values. Unknown products have any other combination.
+
+    Unsliced and unknown products, products missing either datatake identifier
+    field, and products with missing or unrecognized scene names are retained
+    without datatake-based deduplication.
 
     Returns
     -------
@@ -93,10 +128,11 @@ def _filter_s1_duplicates(
         Selected original rows in input order, with their index labels,
         column order, dtypes, and any additional columns preserved.
     """
-    datatake_keys = ["sensor", "frameNumber"]
+    identity_keys = ["sensor", "frameNumber"]
+    datatake_keys = identity_keys + ["_product_family"]
     slicing_keys = ["slice_number", "total_slices"]
     dup_keys = datatake_keys + slicing_keys
-    required = ["scene", *dup_keys, "processing_date"]
+    required = ["scene", *identity_keys, *slicing_keys, "processing_date"]
     missing = [column for column in required if column not in values.columns]
     if missing:
         raise ValueError(f"Missing required Sentinel-1 columns: {', '.join(missing)}")
@@ -128,12 +164,17 @@ def _filter_s1_duplicates(
             index=work.index, dtype=object,
         )
 
+    product_columns = ["_product_family", "_product_configuration"]
+    work[product_columns] = pd.DataFrame(
+        [_s1_product_identity(scene) for scene in work.loc[valid, "scene"]],
+        index=work.index[valid], columns=product_columns,
+    )
     identified = work[datatake_keys].notna().all(axis=1)
     sliced = slicing.eq("regular") & identified
     nrt_sliced = slicing.eq("nrt") & identified
 
-    # Determine whether a datatake ever has proper slicing.
-    # Proper slicing supersedes NRT slicing regardless of processing date.
+    # Proper slicing supersedes NRT slicing within the same datatake and
+    # product family, regardless of processing date.
     # The result is a boolean Series aligned to the full DataFrame index.
     has_proper_slices = (
         work.loc[identified, datatake_keys].assign(_sliced=sliced)
@@ -144,22 +185,31 @@ def _filter_s1_duplicates(
 
     drop_nrt = nrt_sliced & has_proper_slices
 
-    # A datatake can contain several configurations. Use the same dominant
-    # configuration across its regular slices, while ranking every candidate.
+    # Count distinct slices per configuration within each datatake and family.
     candidates = work.loc[sliced].copy()
-    candidates["_product_type"] = candidates["scene"].map(lambda scene: Path(scene).name[:16])
-    dominant_type = (
-        candidates.groupby(datatake_keys)["_product_type"]
-        .transform(lambda types: types.value_counts().idxmax())
+    configuration_key = ["_product_configuration"]
+    coverage = (
+        candidates.drop_duplicates(dup_keys + configuration_key)
+        .groupby(datatake_keys + configuration_key, observed=True, as_index=False)
+        .size()
     )
-    candidates["_type_compatible"] = candidates["_product_type"].eq(dominant_type)
+    dominant = (
+        coverage.sort_values(["size", "_product_configuration"], ascending=[False, True])
+        .drop_duplicates(datatake_keys)
+        .set_index(datatake_keys)["_product_configuration"]
+        .rename("_dominant_configuration")
+    )
+    candidates = candidates.join(dominant, on=datatake_keys)
+    candidates["_matches_dominant"] = candidates["_product_configuration"].eq(
+        candidates["_dominant_configuration"]
+    )
     candidates["_scene_path"] = candidates["scene"].astype(str)
     candidates["_position"] = candidates.index
 
     # Include total_slices in the key because slice numbering can reset within a datatake.
     best_idx = (
         candidates.sort_values(
-            ["_type_compatible", "processing_date", "_scene_path", "_position"],
+            ["_matches_dominant", "processing_date", "_scene_path", "_position"],
             ascending=[False, False, True, True],
             na_position="last",
         )
@@ -173,7 +223,7 @@ def _filter_s1_duplicates(
 
     # Datatakes affected by obsolete NRT products
     nrt_affected = (
-        work.loc[drop_nrt, datatake_keys]
+        work.loc[drop_nrt, identity_keys]
         .drop_duplicates()
     )
     nrt_affected = [f"{r.sensor}_{r.frameNumber}"
@@ -183,7 +233,7 @@ def _filter_s1_duplicates(
 
     # Datatakes affected by slice deduplication
     sliced_affected = (
-        work.loc[drop_sliced, datatake_keys]
+        work.loc[drop_sliced, identity_keys]
         .drop_duplicates()
     )
     sliced_affected = [f"{r.sensor}_{r.frameNumber}"

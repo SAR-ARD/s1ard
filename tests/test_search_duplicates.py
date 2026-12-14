@@ -14,12 +14,15 @@ NEWER = '2020-07-10T01:00:00Z'
 NEWEST = '2020-07-11T01:00:00Z'
 
 
-def _scene(product_id, *, offset=0, sensor='S1A', frame_number='03DDAA', polarization='DV'):
+def _scene(
+    product_id, *, offset=0, sensor='S1A', frame_number='03DDAA', polarization='DV',
+    mode='IW', product='GRDH',
+):
     start = datetime(2020, 7, 8, 18, 26, 43) + timedelta(seconds=offset)
     stop = start + timedelta(seconds=25)
     orbit = {'S1A': '033367', 'S1B': '022382'}[sensor]
     return (
-        f'/catalog/{sensor}_IW_GRDH_1S{polarization}_'
+        f'/catalog/{sensor}_{mode}_{product}_1S{polarization}_'
         f'{start:%Y%m%dT%H%M%S}_{stop:%Y%m%dT%H%M%S}_{orbit}_{frame_number}_{product_id}.SAFE'
     )
 
@@ -477,3 +480,141 @@ def test_regular_slice_deduplication_logs_at_debug_level(caplog, capsys):
     assert (
         's1ard', logging.DEBUG, "regularly sliced datatakes affected by duplication: ['S1A_03DDAA']",
     ) in caplog.record_tuples
+
+
+def test_regular_grd_and_slc_share_slice_identity():
+    grd = _scene('9550')
+    slc = _scene('9551', product='SLC_')
+    values = _scene_frame((grd, 1, 2, OLDER), (slc, 1, 2, NEWER))
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values)
+
+
+@pytest.mark.parametrize(
+    ('first_options', 'second_options'), [
+        ({}, {'product': 'SLC_'}),
+        ({}, {'mode': 'EW', 'product': 'GRDM', 'polarization': 'DH'}),
+        ({}, {'mode': 'S1', 'product': 'GRDF'}),
+        ({'mode': 'S1', 'product': 'GRDF'}, {'mode': 'S2', 'product': 'GRDF'}),
+        ({'product': 'SLC_'}, {'mode': 'WV', 'product': 'SLC_', 'polarization': 'SV'}),
+    ],
+    ids=['grd-and-slc', 'iw-and-ew', 'iw-and-stripmap', 'stripmap-swaths', 'iw-and-wv'],
+)
+def test_product_families_deduplicate_independently(first_options, second_options):
+    first_original = _scene('9550', **first_options)
+    first_latest = _scene('304A', **first_options)
+    second_original = _scene('9551', **second_options)
+    second_latest = _scene('304B', **second_options)
+    values = _scene_frame(
+        (first_original, 1, 2, OLDER), (second_latest, 1, 2, NEWEST),
+        (second_original, 1, 2, OLDER), (first_latest, 1, 2, NEWER),
+    )
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[1, 3]])
+
+
+@pytest.mark.parametrize(
+    ('regular_options', 'nrt_options'), [
+        ({}, {'product': 'SLC_'}),
+        ({'product': 'SLC_'}, {}),
+        ({}, {'mode': 'EW', 'product': 'GRDM', 'polarization': 'DH'}),
+    ],
+    ids=['grd-regular-slc-nrt', 'slc-regular-grd-nrt', 'iw-regular-ew-nrt'],
+)
+def test_regular_slice_keeps_nrt_in_another_family(regular_options, nrt_options):
+    regular = _scene('9550', **regular_options)
+    nrt = _scene('304A', **nrt_options)
+    values = _scene_frame((regular, 1, 2, OLDER), (nrt, 0, 0, NEWER))
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values)
+
+
+@pytest.mark.parametrize('nrt_date', [OLDER, NEWEST], ids=['nrt-older', 'nrt-newer'])
+def test_regular_slice_supersedes_nrt_of_another_configuration_in_same_family(nrt_date):
+    regular = _scene('9550')
+    nrt = _scene('304A', product='GRDM', polarization='SV')
+    values = _scene_frame((nrt, 0, 0, nrt_date), (regular, 1, 2, NEWER))
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[1]])
+
+
+def test_dominant_configuration_is_selected_within_each_family():
+    values = _scene_frame(
+        (_scene('9550'), 1, 3, OLDER),
+        (_scene('9551', offset=23), 2, 3, OLDER),
+        (_scene('9552', offset=46), 3, 3, OLDER),
+        (_scene('9553', product='SLC_'), 1, 3, OLDER),
+        (_scene('9554', offset=23, product='SLC_'), 2, 3, OLDER),
+        (_scene('304A', product='SLC_', polarization='SV'), 1, 3, NEWER),
+    )
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[:5])
+
+
+def test_dominant_configuration_uses_distinct_slices():
+    first = _scene('9550', polarization='SV')
+    second = _scene('9551', offset=23, polarization='SV')
+    values = _scene_frame(
+        (first, 1, 2, OLDER), (second, 2, 2, OLDER),
+        (_scene('304A'), 1, 2, OLDER),
+        (_scene('304B'), 1, 2, NEWER),
+        (_scene('304C'), 1, 2, NEWEST),
+    )
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[0, 1]])
+
+
+def test_dominant_configuration_counts_slices_with_different_totals():
+    first = _scene('9550', polarization='SV')
+    reset = _scene('9551', offset=46, polarization='SV')
+    competing = _scene('304A')
+    values = _scene_frame(
+        (first, 1, 2, OLDER), (reset, 1, 3, OLDER), (competing, 1, 2, NEWER),
+    )
+
+    pd.testing.assert_frame_equal(_filter_s1_duplicates(values), values.iloc[[0, 1]])
+
+
+@pytest.mark.parametrize('reverse', [False, True], ids=['forward', 'reverse'])
+def test_dominant_configuration_breaks_coverage_ties_lexicographically(reverse):
+    first = _scene('9550')
+    second = _scene('9551', offset=23)
+    values = _scene_frame(
+        (_scene('304A', polarization='SV'), 1, 2, NEWER),
+        (first, 1, 2, OLDER),
+        (_scene('304B', offset=23, polarization='SV'), 2, 2, NEWER),
+        (second, 2, 2, OLDER),
+        (_scene('304C', offset=23, polarization='SV'), 2, 2, NEWEST),
+    )
+    if reverse:
+        values = values.iloc[::-1]
+
+    assert sorted(_filter_s1_duplicates(values)['scene']) == sorted([first, second])
+
+
+@pytest.mark.parametrize(
+    'unknown_scene', [None, pd.NA, float('nan'), '', '/catalog/unrecognized.SAFE'],
+    ids=['none', 'pd-na', 'nan', 'empty', 'unrecognized'],
+)
+def test_missing_or_unrecognized_scene_names_do_not_participate(unknown_scene):
+    values = _scene_frame(
+        (_scene('9550'), 1, 4, OLDER),
+        (_scene('304A', polarization='SV'), 1, 4, NEWEST),
+        (_scene('9551', offset=23), 2, 4, OLDER),
+        (_scene('9552', offset=46, polarization='SV'), 3, 4, NEWER),
+        (_scene('9553', offset=69, polarization='SV'), 4, 4, NEWER),
+        (_scene('9554', frame_number='03DDAB'), 1, 2, NEWER),
+        (_scene('9555', frame_number='03DDAB'), 0, 0, OLDER),
+        (_scene('9556'), 0, 0, OLDER),
+    )
+    # Keep sensor and datatake metadata populated while replacing the scene names.
+    values.loc[3:4, 'scene'] = values.loc[3:4, 'scene'].str.replace(
+        '.SAFE', '-malformed.SAFE', regex=False,
+    )
+    values.loc[[5, 7], 'scene'] = unknown_scene
+    before = values.copy(deep=True)
+
+    result = _filter_s1_duplicates(values)
+
+    pd.testing.assert_frame_equal(result, before.iloc[[0, 2, 3, 4, 5, 6, 7]])
+    pd.testing.assert_frame_equal(values, before)
