@@ -30,7 +30,7 @@ def open_catalog():
 
 def test_url_initialization(open_catalog):
     STACArchive(url=URL, collections=GRD, timeout=15)
-    
+
     open_catalog.assert_called_once_with(url=URL, timeout=15, stac_io=ANY)
 
 
@@ -43,16 +43,16 @@ def test_url_initialization(open_catalog):
 )
 def test_collections(open_catalog, collections, expected):
     archive = STACArchive(url=URL, collections=collections)
-    
+
     assert archive.collections == expected
 
 
 def test_client_initialization(open_catalog):
     client = Mock(spec=Client)
     client.get_self_href.return_value = URL
-    
+
     archive = STACArchive(catalog=client, collections=GRD)
-    
+
     assert archive.catalog is client
     open_catalog.assert_not_called()
 
@@ -60,7 +60,7 @@ def test_client_initialization(open_catalog):
 @pytest.mark.parametrize('use_both', [False, True], ids=['neither', 'both'])
 def test_invalid_initialization(open_catalog, use_both):
     kwargs = {'url': URL, 'catalog': Mock(spec=Client)} if use_both else {}
-    
+
     with pytest.raises(ValueError):
         STACArchive(collections=GRD, **kwargs)
 
@@ -97,7 +97,7 @@ def test_query_filters(
     expected,
 ):
     archive.select(**{field: value})
-    
+
     assert open_catalog.return_value.search.call_args.kwargs['filter'] == {
         'op': 'and',
         'args': [{'op': operator, 'args': [{'property': property_name}, expected]}],
@@ -107,7 +107,7 @@ def test_query_filters(
 @pytest.mark.parametrize('datatake', ['03DDAA', 0x03DDAA], ids=['hex', 'integer'])
 def test_datatake_filter(archive, open_catalog, datatake):
     archive.select(frameNumber=datatake)
-    
+
     assert open_catalog.return_value.search.call_args.kwargs['filter'] == {
         'op': 'and',
         'args': [{'op': '=', 'args': [{'property': 's1:datatake'}, '03DDAA']}],
@@ -121,7 +121,7 @@ def test_combined_filters(archive, open_catalog):
         acquisition_mode='IW',
         frameNumber='03DDAA',
     )
-    
+
     cql = open_catalog.return_value.search.call_args.kwargs['filter']
     assert cql['op'] == 'and'
     assert len(cql['args']) == 4
@@ -152,7 +152,7 @@ def test_temporal_filters(
         maxdate='20200708T182800',
         date_strict=strict,
     )
-    
+
     query = open_catalog.return_value.search.call_args.kwargs
     start, end = '2020-07-08T18:26:00Z', '2020-07-08T18:28:00Z'
     assert query['datetime'] == [start, end]
@@ -183,7 +183,7 @@ def test_open_temporal_intervals(
 ):
     date = '2020-07-08T18:26:00Z'
     archive.select(**{bound: date}, date_strict=strict)
-    
+
     query = open_catalog.return_value.search.call_args.kwargs
     assert query['datetime'] == ([date, None] if bound == 'mindate' else [None, date])
     assert query['filter'] == {
@@ -196,15 +196,15 @@ def test_utc_conversion(archive, open_catalog):
     start = datetime(2020, 7, 8, 18, 26, tzinfo=timezone.utc)
     end = datetime(2020, 7, 8, 18, 28, tzinfo=timezone.utc)
     offset = timezone(timedelta(hours=5, minutes=30))
-    
+
     search = open_catalog.return_value.search
     archive.select(mindate=start, maxdate=end)
     utc_query = search.call_args.kwargs
     assert utc_query['datetime'] == ['2020-07-08T18:26:00Z', '2020-07-08T18:28:00Z']
-    
+
     archive.select(mindate=start.replace(tzinfo=None), maxdate=end.replace(tzinfo=None))
     assert search.call_args.kwargs == utc_query
-    
+
     archive.select(mindate=start.astimezone(offset), maxdate=end.astimezone(offset))
     assert search.call_args.kwargs == utc_query
 
@@ -213,7 +213,7 @@ def test_spatial_filter(archive, open_catalog):
     polygon = box(10, 45, 11, 46)
     with wkt2vector(polygon.wkt, srs=4326) as vector:
         archive.select(vectorobject=vector)
-    
+
     intersects = shape(open_catalog.return_value.search.call_args.kwargs['intersects'])
     assert intersects.equals(polygon)
 
@@ -225,10 +225,10 @@ def test_spatial_reprojection(archive, open_catalog):
     with wkt2vector(projected.wkt, srs=3857) as vector:
         original_wkt = vector.convert2wkt()
         archive.select(vectorobject=vector)
-        
+
         assert vector.getProjection('epsg') == 3857
         assert vector.convert2wkt() == original_wkt
-    
+
     intersects = shape(open_catalog.return_value.search.call_args.kwargs['intersects'])
     assert intersects.geom_type == 'Polygon'
     assert intersects.is_valid
@@ -240,7 +240,7 @@ def test_spatial_multipolygon(archive, open_catalog):
     assert multipolygon.is_valid
     with wkt2vector(multipolygon.wkt, srs=4326) as vector:
         archive.select(vectorobject=vector)
-    
+
     intersects = shape(open_catalog.return_value.search.call_args.kwargs['intersects'])
     assert intersects.is_valid
     assert intersects.equals(multipolygon)
@@ -251,7 +251,7 @@ def test_spatial_multiple_features(archive, open_catalog):
     with wkt2vector([polygon.wkt for polygon in polygons], srs=4326) as vector:
         with pytest.raises(RuntimeError, match='one feature'):
             archive.select(vectorobject=vector)
-    
+
     open_catalog.return_value.search.assert_not_called()
 
 
@@ -287,7 +287,7 @@ def test_return_values(archive, stac_item):
         'mindate', 'product', 'geometry_wkt', 'geometry_wkb',
     ]
     [row] = archive.select(return_value=fields, check_exist=False)
-    
+
     assert isinstance(row, tuple)
     assert row[:7] == (
         'S1A', '20200708T182708', stac_item.assets['folder'].href,
@@ -300,7 +300,7 @@ def test_return_geometry(archive, stac_item):
     [(text, binary)] = archive.select(
         return_value=['geometry_wkt', 'geometry_wkb'], check_exist=False,
     )
-    
+
     expected = shape(stac_item.geometry)
     assert isinstance(text, str)
     assert isinstance(binary, bytes)
@@ -336,7 +336,7 @@ def test_scene_path_extraction(archive, stac_item, nested):
     scene = Path(asset.href)
     if nested:
         asset.href = (scene / 'measurement' / 'image.tiff').as_posix()
-    
+
     [result] = archive.select(check_exist=False)
     assert Path(result) == scene
 
@@ -347,7 +347,7 @@ def test_scene_path_file_uri(archive, stac_item):
     # Use a POSIX-style asset URI like those published by the catalog.
     scene = '/' + local_path.relative_to(local_path.anchor).as_posix()
     asset.href = f'file://{scene}'
-    
+
     assert archive.select(check_exist=False) == [scene]
 
 
@@ -365,7 +365,7 @@ def test_scene_existence(archive, stac_item, tmp_path, exists, check_exist):
         with pytest.raises(RuntimeError, match='scene does not exist locally'):
             archive.select(check_exist=True)
         return
-    
+
     [result] = archive.select(check_exist=check_exist)
     assert Path(result) == (scene.resolve() if exists else scene)
 
@@ -383,7 +383,7 @@ def make_stac_item(stac_item):
         asset = item.assets['folder']
         asset.href = Path(asset.href).with_name(f'{scene_id}.SAFE').as_posix()
         return item
-    
+
     return make_item
 
 
@@ -396,7 +396,7 @@ def test_duplicate_selection(archive, stac_item, make_stac_item, newest_first):
     newer = make_stac_item(stac_item.id[:-4] + '0001', created='2020-07-10T01:00:00Z')
     items = [newer, stac_item] if newest_first else [stac_item, newer]
     archive.catalog.search.return_value.items.return_value = items
-    
+
     assert archive.select(check_exist=False) == [newer.assets['folder'].href]
 
 
@@ -421,7 +421,7 @@ def test_multiple_duplicate_groups(archive, stac_item, make_stac_item):
     archive.catalog.search.return_value.items.return_value = [
         second_latest, stac_item, second_older, first_latest,
     ]
-    
+
     expected = [item.assets['folder'].href for item in (first_latest, second_latest)]
     assert sorted(archive.select(check_exist=False)) == sorted(expected)
 
@@ -450,7 +450,7 @@ def test_distinct_acquisitions(
 ):
     other = make_stac_item(stac_item.id.replace(original, replacement, 1), **properties)
     archive.catalog.search.return_value.items.return_value = [other, stac_item]
-    
+
     expected = [item.assets['folder'].href for item in (stac_item, other)]
     assert sorted(archive.select(check_exist=False)) == sorted(expected)
 

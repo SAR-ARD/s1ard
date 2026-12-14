@@ -1,6 +1,5 @@
 import json
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from unittest.mock import Mock
 
 import duckdb
@@ -114,9 +113,12 @@ def _select_both(archives, **kwargs):
     return stac.select(check_exist=False, **kwargs), parquet.select(**kwargs)
 
 
-def _assert_scenes(archives, expected, **kwargs):
+def _assert_scenes(archives, items, expected, **kwargs):
+    scenes = {item.id[-4:]: item.assets['folder'].href for item in items}
+    assert len(scenes) == len(items)
+    expected_paths = sorted(scenes[identifier] for identifier in expected)
     for result in _select_both(archives, **kwargs):
-        assert sorted(Path(scene).stem[-4:] for scene in result) == sorted(expected)
+        assert sorted(result) == expected_paths
 
 
 def test_regular_slicing_and_product_families(make_archives):
@@ -133,8 +135,8 @@ def test_regular_slicing_and_product_families(make_archives):
     archives = make_archives(items)
 
     # No query predicates. The reset slice, SLC and EW products each survive.
-    _assert_scenes(archives, ['0002', '0003', '0004', '0007', '0008'])
-    _assert_scenes(archives, ['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008'],
+    _assert_scenes(archives, items, ['0002', '0003', '0004', '0007', '0008'])
+    _assert_scenes(archives, items, ['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008'],
                    filter_duplicates=False)
 
 
@@ -153,7 +155,7 @@ def test_acquisition_time_fallback_across_slicing_regimes(make_archives):
     del items[-2].properties['s1:datatake']
     items[-1].properties['s1:datatake'] = None
 
-    _assert_scenes(make_archives(items), ['0012', '0014', '0015', '0017', '0019'])
+    _assert_scenes(make_archives(items), items, ['0012', '0014', '0015', '0017', '0019'])
 
 
 @pytest.mark.parametrize('platform', [None, 'unknown-platform'], ids=['null-platform', 'unknown-platform'])
@@ -167,7 +169,7 @@ def test_unrecognized_platform_cannot_supersede_nrt(make_archives, platform):
         item.properties['platform'] = platform
     archives = make_archives(items)
 
-    _assert_scenes(archives, ['0021', '0023'])
+    _assert_scenes(archives, items, ['0021', '0023'])
     if platform is not None:
         assert archives[1].select(return_value='sensor') == [platform, platform]
 
@@ -190,7 +192,7 @@ def test_processing_date_equivalence(make_archives, first, second, expected):
         _item('0002', processing=second[0], created=second[1]),
     ]
 
-    _assert_scenes(make_archives(items), [expected])
+    _assert_scenes(make_archives(items), items, [expected])
 
 
 @pytest.mark.parametrize(
@@ -211,7 +213,7 @@ def test_absent_optional_columns(make_archives, omit, expected):
         for key in omit:
             del item.properties[key]
 
-    _assert_scenes(make_archives(items, omit=omit), [expected])
+    _assert_scenes(make_archives(items, omit=omit), items, [expected])
 
 
 def test_malformed_processing_date_equivalence(make_archives):
@@ -225,7 +227,7 @@ def test_malformed_processing_date_equivalence(make_archives):
         stac.select(check_exist=False)
     with pytest.raises(ValueError, match='Invalid processing_date'):
         parquet.select()
-    _assert_scenes((stac, parquet), ['0001', '0002'], filter_duplicates=False)
+    _assert_scenes((stac, parquet), items, ['0001', '0002'], filter_duplicates=False)
     assert _select_both((stac, parquet), return_value='product', filter_duplicates=False) == (
         ['GRD', 'GRD'], ['GRD', 'GRD'],
     )
@@ -239,7 +241,7 @@ def test_disabled_deduplication_does_not_require_optional_metadata(make_archives
             del item.properties[key]
     archives = make_archives(items, omit=omit)
 
-    _assert_scenes(archives, ['0001', '0002'], filter_duplicates=False)
+    _assert_scenes(archives, items, ['0001', '0002'], filter_duplicates=False)
     with pytest.raises(duckdb.BinderException, match='platform'):
         archives[1].select(return_value='sensor', filter_duplicates=False)
     with pytest.raises(duckdb.BinderException, match='s1:datatake'):
@@ -283,7 +285,7 @@ def test_public_processing_date_does_not_use_created_fallback(make_archives, tim
     winner = _item('0002', slicing=(1, 2), processing=None, created=NEWER)
     distinct = _item('0003', offset=23, slicing=(2, 2), processing=OLDER)
     archives = make_archives([old, winner, distinct], timestamp_columns=timestamp_columns)
-    _assert_scenes(archives, ['0002', '0003'])
+    _assert_scenes(archives, [old, winner, distinct], ['0002', '0003'])
 
     rows = archives[1].select(return_value=['scene', 'processing_date', 'slice_number', 'total_slices'])
     assert len(rows) == 2

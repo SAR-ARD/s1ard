@@ -68,9 +68,9 @@ def _s1_product_identity(scene: Any) -> tuple[str | None, ...]:
 
     Validate the basename using the SAFE naming pattern. The family uses
     the platform, mode code (swath for stripmap), and basic product type.
-    The configuration is the full 16-character prefix. Acquisition fields
-    are returned as encoded in the name. Missing or unrecognized names
-    have no identity.
+    The configuration is the full 16-character prefix. SAFE, ZIP and
+    extensionless names are accepted. Acquisition fields are returned as
+    encoded in the name. Missing or unrecognized names have no identity.
     """
     try:
         # Scene paths in a catalog can use either path separator.
@@ -238,8 +238,6 @@ def _filter_s1_duplicates(
         .index
     )
     drop_sliced = sliced & ~work.index.isin(best_idx)
-    #######################################################################
-    # Summary logging
 
     # Datatakes affected by obsolete NRT products
     nrt_affected = (
@@ -249,7 +247,7 @@ def _filter_s1_duplicates(
     nrt_affected = [f"{r.sensor}_{r.frameNumber}"
                     for r in nrt_affected.itertuples(index=False)]
     if len(nrt_affected) > 0:
-        log.debug(f'datatakes affected by NRT slicing: {nrt_affected}')
+        log.debug('datatakes affected by NRT slicing: %s', nrt_affected)
 
     # Datatakes affected by slice deduplication
     sliced_affected = (
@@ -260,7 +258,7 @@ def _filter_s1_duplicates(
                        for r in sliced_affected.itertuples(index=False)]
     if len(sliced_affected) > 0:
         log.debug('regularly sliced datatakes affected by duplication: %s', sliced_affected)
-    #######################################################################
+
     to_drop = drop_nrt | drop_sliced
 
     # Only surviving rows with recognized names can match by acquisition.
@@ -302,7 +300,7 @@ def _filter_s1_duplicates(
             to_drop |= work.index.isin(drop_fallback)
 
     # Apply the positional mask to the original rows and their full schema.
-    log.debug(f"removed {to_drop.sum()} duplicate(s)")
+    log.debug("removed %s duplicate(s)", to_drop.sum())
     if to_drop.any():
         return values.iloc[work.index[~to_drop]]
     return values.iloc[:]
@@ -353,7 +351,7 @@ class STACArchive(SceneArchive):
             raise ValueError(
                 "Exactly one of 'url' and 'catalog' must be provided."
             )
-        
+
         if isinstance(collections, str):
             self.collections = [collections]
         elif isinstance(collections, list):
@@ -362,15 +360,15 @@ class STACArchive(SceneArchive):
             raise TypeError(
                 "'collections' must be of type str or list"
             )
-        
+
         if catalog is not None and not isinstance(catalog, Client):
             raise TypeError(
                 "'catalog' must be of type pystac_client.Client"
             )
-        
+
         self.timeout = timeout
         self.max_tries = max_retries
-        
+
         if catalog is not None:
             self.catalog = catalog
             self.url = catalog.get_self_href()
@@ -426,7 +424,7 @@ class STACArchive(SceneArchive):
             filter_duplicates: bool = True,
     ) -> list[str | bytes] | list[tuple[str | bytes]]:
         """
-        Select scenes from the catalog. By default, :func:`_filter_s1_duplicates`
+        Select scenes from the catalog. By default, ``_filter_s1_duplicates()``
         deduplicates Sentinel-1 products using slice metadata with exact
         acquisition-time fallback. The optional `s1:processing_date` property takes
         precedence over `created` when non-null. If both are missing or null,
@@ -678,12 +676,6 @@ class STACParquetArchive(SceneArchive):
                       f'scene(s) crossing the antimeridian')
         return out
     
-    @staticmethod
-    def _filter_duplicates(
-            values: pd.DataFrame
-    ) -> pd.DataFrame:
-        return _filter_s1_duplicates(values)
-    
     def close(self) -> None:
         pass
     
@@ -704,7 +696,7 @@ class STACParquetArchive(SceneArchive):
         """
         Select scenes from a STAC catalog's geoparquet dump.
 
-        :func:`_filter_s1_duplicates` applies slice-based deduplication and exact
+        ``_filter_s1_duplicates()`` applies slice-based deduplication and exact
         acquisition-time fallback. Missing optional deduplication columns are
         treated as null internally. The effective processing date uses non-null
         `s1:processing_date`, then `created`, then a missing value. The public
@@ -769,9 +761,8 @@ class STACParquetArchive(SceneArchive):
 
         Returns
         -------
-            the selected return value(s). Depending on whether a single or multiple
-            values have been defined for `return_value`, the returned list will
-            contain strings or tuples.
+            A list of scalar values for one requested field, or a list of tuples
+            containing the values in the requested field order for multiple fields.
         
         See Also
         --------
@@ -904,7 +895,7 @@ class STACParquetArchive(SceneArchive):
             metadata["processing_date"] = processing_dates.where(
                 processing_dates.notna(), result["_created"].astype(object),
             )
-            result = result.loc[self._filter_duplicates(metadata).index]
+            result = result.loc[_filter_s1_duplicates(metadata).index]
 
         if "sensor" in return_values:
             result = result.assign(sensor=result["sensor"].replace(lookup_platform_rev))

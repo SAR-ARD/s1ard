@@ -129,11 +129,11 @@ def test_temporal_selection(archive_setup):
         'return_value': ['mindate', 'maxdate'],
         **search_options,
     }
-    
+
     with archive:
         strict = archive.select(**query, date_strict=True)
         overlap = archive.select(**query, date_strict=False)
-    
+
     assert sorted(strict) == [('20200708T182643', '20200708T182708')]
     assert sorted(overlap) == [
         ('20200708T182614', '20200708T182643'),
@@ -150,11 +150,11 @@ def _assert_scalar_filter(archive_setup, field, nonmatching):
         'date_strict': True, 'return_value': ['mindate', 'maxdate'],
         **search_options,
     }
-    
+
     with archive:
         matching = archive.select(**query)
         excluded = archive.select(**(query | {field: nonmatching}))
-    
+
     assert sorted(matching) == [('20200708T182643', '20200708T182708')]
     assert excluded == []
 
@@ -171,11 +171,11 @@ def test_product_filter(archive_setup):
         'date_strict': True, 'return_value': ['product', 'mindate', 'maxdate'],
         **search_options,
     }
-    
+
     with archive:
         grd = archive.select(product='GRD', **query)
         slc = archive.select(product='SLC', **query)
-    
+
     assert sorted(grd) == [('GRD', '20200708T182643', '20200708T182708')]
     expected_slc = (
         [('SLC', '20200708T182641', '20200708T182709')] if isinstance(
@@ -202,7 +202,7 @@ def test_aoi_date(archive_setup):
                     date_strict=False, return_value='ASF',
                 )
             archive.insert(scenes)
-        
+
         scenes, tiles = scene_select(
             archive=archive,
             sensor='S1A', product='GRD',
@@ -240,7 +240,7 @@ def test_spatial_filter(archive_setup):
                 **SPATIAL_QUERY,
                 **search_options,
             )
-    
+
     assert sorted(matching) == EXPECTED_INTERVAL
     assert excluded == []
 
@@ -249,7 +249,7 @@ def test_spatial_reprojection(archive_setup):
     archive, search_options, _ = archive_setup
     to_mercator = Transformer.from_crs(4326, 3857, always_xy=True)
     projected = transform(to_mercator.transform, INSIDE_FOOTPRINT)
-    
+
     with archive:
         for polygon, epsg in [(INSIDE_FOOTPRINT, 4326), (projected, 3857)]:
             with wkt2vector(polygon.wkt, srs=epsg) as vector:
@@ -259,7 +259,7 @@ def test_spatial_reprojection(archive_setup):
                     **SPATIAL_QUERY,
                     **search_options,
                 )
-                
+
                 assert vector.convert2wkt() == original
                 assert vector.getProjection('epsg') == epsg
                 assert sorted(result) == EXPECTED_INTERVAL
@@ -292,7 +292,7 @@ def test_return_value_order(archive_setup):
         'mindate',
         'product',
     ]
-    
+
     assert _select_return_values(archive_setup, fields) == [
         ('20200708T182708', '03DDAA', 'IW', 'S1A', '20200708T182643', 'GRD'),
     ]
@@ -330,11 +330,11 @@ EXPECTED_DATATAKE = [('03DDAA', '20200708T182643', '20200708T182708')]
 def test_datatake_filter(archive_setup):
     archive, search_options, _ = archive_setup
     query = {**DATATAKE_QUERY, **search_options}
-    
+
     with archive:
         matching = archive.select(frameNumber='03DDAA', **query)
         excluded = archive.select(frameNumber='03DDAB', **query)
-    
+
     assert sorted(matching) == EXPECTED_DATATAKE
     assert excluded == []
 
@@ -345,11 +345,11 @@ def test_datatake_filter(archive_setup):
 def test_datatake_integer(archive_setup):
     archive, search_options, _ = archive_setup
     query = {**DATATAKE_QUERY, **search_options}
-    
+
     with archive:
         hexadecimal = archive.select(frameNumber='03DDAA', **query)
         integer = archive.select(frameNumber=0x03DDAA, **query)
-    
+
     assert sorted(hexadecimal) == EXPECTED_DATATAKE
     assert sorted(integer) == EXPECTED_DATATAKE
 
@@ -385,7 +385,7 @@ def test_open_temporal_intervals(
         ('20200708T182643', '20200708T182708'),
         ('20200708T182708', '20200708T182733'),
     }
-    
+
     with archive:
         reference = sorted(archive.select(**query))
         assert known_intervals.issubset(reference)
@@ -396,9 +396,9 @@ def test_open_temporal_intervals(
         # exclusion.
         if (bound, limit, date_strict) != ('mindate', '20200708T182640', False):
             assert expected != reference
-        
+
         result = archive.select(**query, **{bound: limit}, date_strict=date_strict)
-    
+
     assert sorted(result) == expected
 
 
@@ -429,5 +429,5 @@ def test_temporal_utc_conversion(archive_setup, bounds):
             mindate=mindate, maxdate=maxdate, date_strict=True,
             return_value=['mindate', 'maxdate'], **search_options,
         )
-    
+
     assert result == [('20200708T182643', '20200708T182708')]

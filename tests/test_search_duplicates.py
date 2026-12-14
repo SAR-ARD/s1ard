@@ -1,12 +1,11 @@
 import logging
 from datetime import datetime, timedelta
 from pathlib import PureWindowsPath
-from unittest.mock import patch
 
 import pandas as pd
 import pytest
 
-from s1ard.search import STACParquetArchive, _classify_s1_slicing, _filter_s1_duplicates
+from s1ard.search import _classify_s1_slicing, _filter_s1_duplicates
 
 
 OLDER = '2020-07-09T01:00:00Z'
@@ -182,16 +181,6 @@ def test_unique_slice_with_different_configuration():
     result = _filter_s1_duplicates(values)
 
     assert sorted(result['scene']) == sorted([first, second, other_configuration])
-
-
-def test_parquet_archive_delegates_duplicate_filtering():
-    values = _scene_frame((_scene('9550'), 1, 2, OLDER))
-    expected = _scene_frame()
-    with patch('s1ard.search._filter_s1_duplicates', return_value=expected) as filter_duplicates:
-        result = STACParquetArchive._filter_duplicates(values)
-
-    filter_duplicates.assert_called_once_with(values)
-    assert result is expected
 
 
 def test_filter_preserves_input_and_output_structure():
