@@ -702,7 +702,15 @@ class STACParquetArchive(SceneArchive):
             filter_duplicates: bool = True
     ) -> list[str | bytes] | list[tuple[str | bytes]]:
         """
-        Select scenes from a STAC catalog's geoparquet dump. Used STAC property keys:
+        Select scenes from a STAC catalog's geoparquet dump.
+
+        :func:`_filter_s1_duplicates` applies slice-based deduplication and exact
+        acquisition-time fallback. Missing optional deduplication columns are
+        treated as null internally. The effective processing date uses non-null
+        `s1:processing_date`, then `created`, then a missing value. The public
+        `processing_date` return value always represents `s1:processing_date`.
+
+        Used STAC property keys:
 
         - platform
         - start_datetime
@@ -712,7 +720,8 @@ class STACParquetArchive(SceneArchive):
         - s1:datatake (custom)
         - s1:slice_number (custom)
         - s1:total_slices (custom)
-        - s1:processing_date (custom)
+        - s1:processing_date (optional for deduplication)
+        - created (optional processing-date fallback)
 
         Parameters
         ----------
@@ -748,14 +757,15 @@ class STACParquetArchive(SceneArchive):
             - sensor: the satellite platform, e.g., S1A or S1B
             - slice_number: the slice number (position) in the datatake
             - total_slices: the number of slices (products) in the datatake
-            - processing_date: the processing datetime in UTC formatted as YYYYmmddTHHMMSS
+            - processing_date: the original s1:processing_date as a pandas datetime value
         frameNumber:
             the data take ID in decimal (int) or hexadecimal (str) representation.
             Requires custom STAC key `s1:datatake`.
         filter_antimeridian:
             remove scenes crossing the antimeridian
         filter_duplicates:
-            Sentinel-1 scenes are often reprocessed. With this, duplicates can be filtered out.
+            filter out reprocessed Sentinel-1 scenes and superseded NRT slices.
+            Set to False to return all matching scenes.
 
         Returns
         -------
@@ -774,9 +784,6 @@ class STACParquetArchive(SceneArchive):
         del pars['return_value']
         del pars['filter_antimeridian']
         del pars['filter_duplicates']
-        
-        duckdb.install_extension('spatial')
-        duckdb.load_extension('spatial')
         
         lookup = {
             'product': 'sar:product_type',
@@ -809,12 +816,6 @@ class STACParquetArchive(SceneArchive):
             if return_value not in return_value_mapping:
                 raise ValueError(f"unsupported return value '{return_value}'.\n"
                                  f"supported options: {list(return_value_mapping.keys())}")
-        
-        return_values_search = return_values.copy()
-        for key in ['geometry_wkt', 'processing_date', 'slice_number',
-                    'total_slices', 'sensor', 'frameNumber', 'scene']:
-            if key not in return_values:
-                return_values_search.append(key)
         
         terms = []
         for key in pars.keys():
@@ -859,27 +860,57 @@ class STACParquetArchive(SceneArchive):
                 else:
                     subterm = f'"{lookup[key]}" IN {tuple(val_format)}'
                 terms.append(subterm)
-        sql_where = ' AND '.join(terms)
-        sql_return_value = ", ".join([f'{return_value_mapping[x]} as {x}'
-                                      for x in return_values_search])
-        sql_query = f"""
-        SELECT {sql_return_value}
-        FROM '{self.files}' WHERE {sql_where}
-        """
-        result = duckdb.query(sql_query).df()
+        source = f"'{self.files}'"
+        projections = {key: return_value_mapping[key] for key in return_values}
+        if filter_antimeridian:
+            projections["geometry_wkt"] = return_value_mapping["geometry_wkt"]
+
+        if filter_duplicates:
+            # DESCRIBE binds the Parquet schema without scanning the rows.
+            columns = {row[0].lower() for row in duckdb.query(f"DESCRIBE SELECT * FROM {source}").fetchall()}
+            optional_types = {
+                "sensor": "VARCHAR", "frameNumber": "VARCHAR",
+                "slice_number": "BIGINT", "total_slices": "BIGINT",
+                "processing_date": "TIMESTAMP",
+            }
+            metadata_columns = ["scene", *optional_types]
+            projections["scene"] = return_value_mapping["scene"]
+            for key, sql_type in optional_types.items():
+                if key not in projections:
+                    projections[key] = (
+                        return_value_mapping[key] if lookup[key].lower() in columns else f"NULL::{sql_type}"
+                    )
+            projections["_created"] = '"created"' if "created" in columns else "NULL::TIMESTAMP"
+
+        if vectorobject is not None or any(key in projections for key in ("geometry_wkt", "geometry_wkb")):
+            try:
+                duckdb.load_extension("spatial")
+            except duckdb.IOException:
+                duckdb.install_extension("spatial")
+                duckdb.load_extension("spatial")
+
+        sql_where = ' WHERE ' + ' AND '.join(terms) if terms else ''
+        sql_return_value = ', '.join(f'{expression} as {key}' for key, expression in projections.items()) or '1'
+        result = duckdb.query(f"SELECT {sql_return_value} FROM {source}{sql_where}").df()
         lookup_platform_rev = {value: key for key, value in lookup_platform.items()}
-        result.replace(to_replace={'sensor': lookup_platform_rev},
-                       inplace=True)
-        
-        # Ensure `processing_date` is a proper datetime dtype.
-        result["processing_date"] = pd.to_datetime(result["processing_date"])
-        
+
         if filter_antimeridian:
             result = self._filter_antimeridian(result)
-        
+
         if filter_duplicates:
-            result = self._filter_duplicates(result)
-        
+            metadata = result[metadata_columns].copy()
+            metadata["sensor"] = metadata["sensor"].map(lookup_platform_rev)
+            processing_dates = metadata["processing_date"].astype(object)
+            metadata["processing_date"] = processing_dates.where(
+                processing_dates.notna(), result["_created"].astype(object),
+            )
+            result = result.loc[self._filter_duplicates(metadata).index]
+
+        if "sensor" in return_values:
+            result = result.assign(sensor=result["sensor"].replace(lookup_platform_rev))
+        if "processing_date" in return_values:
+            result = result.assign(processing_date=pd.to_datetime(result["processing_date"]))
+
         # reduce the return values to those defined by the user
         result = result[return_values]
         
